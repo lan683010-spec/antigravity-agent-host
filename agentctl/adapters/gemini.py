@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -12,12 +13,61 @@ from agentctl.models import CommandSpec, HealthReport, NormalizedEvent, RunReque
 
 class GeminiAdapter(BaseAgentAdapter):
     name = "gemini"
-    description = "Google Gemini CLI (`gemini -p --output-format stream-json`)"
+    description = "Google Gemini CLI (Web Search, Text & Research via `gemini --output-format stream-json`)"
+
+    @staticmethod
+    def _find_gemini_js_from_cmd(cmd_path: Path) -> Path | None:
+        """Follow wrapper `.cmd` files (like G:\\bin\\gemini.cmd) to locate `gemini.js`."""
+        visited: set[Path] = set()
+        current = cmd_path.resolve()
+        for _ in range(4):
+            if current in visited or not current.is_file():
+                break
+            visited.add(current)
+            # Direct sibling node_modules layout
+            candidate = current.parent / "node_modules" / "@google" / "gemini-cli" / "bundle" / "gemini.js"
+            if candidate.is_file():
+                return candidate
+            try:
+                text = current.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                break
+            match = re.search(r'call\s+"([^"]+\.cmd)"', text, re.IGNORECASE)
+            if not match:
+                break
+            next_path = Path(match.group(1))
+            if not next_path.is_absolute():
+                next_path = (current.parent / next_path).resolve()
+            current = next_path
+        return None
 
     def resolve_executable(self) -> tuple[list[str], dict[str, str]]:
-        env_overrides: dict[str, str] = {}
+        """Resolve `node.exe + gemini.js` on Windows to avoid cmd quoting bugs."""
+        env_overrides: dict[str, str] = {"GEMINI_CLI_TRUST_WORKSPACE": "true"}
+
         if os.name == "nt":
+            node_exe = shutil.which("node") or shutil.which("node.exe")
+            candidates: list[Path] = []
             found_cmd = shutil.which("gemini.cmd")
+            if found_cmd:
+                candidates.append(Path(found_cmd))
+            appdata = os.environ.get("APPDATA")
+            if appdata:
+                candidates.append(Path(appdata) / "npm" / "gemini.cmd")
+            for extra in (Path(r"G:\bin\gemini.cmd"), Path(r"G:\gemini-cli\gemini.cmd")):
+                if extra.is_file():
+                    candidates.append(extra)
+
+            for cmd_path in candidates:
+                if not cmd_path.is_file():
+                    continue
+                js_path = self._find_gemini_js_from_cmd(cmd_path)
+                if js_path and js_path.is_file():
+                    local_node = js_path.parents[3] / "node.exe"
+                    resolved_node = str(local_node) if local_node.is_file() else node_exe
+                    if resolved_node:
+                        return [resolved_node, str(js_path)], env_overrides
+
             if found_cmd:
                 return [found_cmd], env_overrides
 
@@ -36,10 +86,10 @@ class GeminiAdapter(BaseAgentAdapter):
 
     def _sandbox_flags(self, sandbox: str) -> list[str]:
         if sandbox == "danger-full-access":
-            return ["--yolo"]
+            return ["--approval-mode", "yolo"]
         if sandbox == "workspace-write":
             return ["--approval-mode", "auto_edit"]
-        return []
+        return ["--approval-mode", "plan"]
 
     def build_run_command(
         self,
@@ -51,8 +101,7 @@ class GeminiAdapter(BaseAgentAdapter):
         exe, env_overrides = self.resolve_executable()
         argv = [
             *exe,
-            "-p",
-            request.prompt,
+            "--skip-trust",
             "--output-format",
             "stream-json",
             *self._sandbox_flags(request.sandbox),
@@ -61,6 +110,7 @@ class GeminiAdapter(BaseAgentAdapter):
             argv.extend(["-m", request.model])
         if request.extra_args:
             argv.extend(request.extra_args)
+        argv.extend(["-p", request.prompt])
         return CommandSpec(argv=argv, stdin_text=None, env_overrides=env_overrides)
 
     def build_resume_command(
@@ -77,10 +127,9 @@ class GeminiAdapter(BaseAgentAdapter):
         exe, env_overrides = self.resolve_executable()
         argv = [
             *exe,
+            "--skip-trust",
             "--resume",
             session_id,
-            "-p",
-            prompt,
             "--output-format",
             "stream-json",
             *self._sandbox_flags(sandbox),
@@ -89,6 +138,7 @@ class GeminiAdapter(BaseAgentAdapter):
             argv.extend(["-m", model])
         if extra_args:
             argv.extend(extra_args)
+        argv.extend(["-p", prompt])
         return CommandSpec(argv=argv, stdin_text=None, env_overrides=env_overrides)
 
     def parse_stdout_line(self, line: str) -> NormalizedEvent | None:
@@ -100,50 +150,93 @@ class GeminiAdapter(BaseAgentAdapter):
             return NormalizedEvent(kind="raw", text=stripped)
 
         ev_type = str(data.get("type") or "")
+        role = str(data.get("role") or "")
         session_id = data.get("session_id") or data.get("sessionId")
 
         if ev_type in ("init", "session_start"):
+            model_val = data.get("model")
             return NormalizedEvent(
                 kind="init",
                 session_id=session_id,
-                model=data.get("model"),
+                model=model_val if model_val and model_val != "auto" else None,
                 raw=data,
             )
         if ev_type in ("thinking", "thought"):
             return NormalizedEvent(
                 kind="thinking",
                 session_id=session_id,
+                subtype="delta" if data.get("delta") else None,
                 text=data.get("text") or data.get("thought"),
                 raw=data,
             )
         if ev_type in ("tool_call", "tool_use"):
+            params = data.get("parameters") or data.get("args") or data.get("input") or ""
             return NormalizedEvent(
                 kind="tool_call",
                 session_id=session_id,
-                tool_name=data.get("tool_name") or data.get("name") or "tool",
-                text=str(data.get("args") or data.get("input") or ""),
+                subtype="started",
+                tool_name=str(data.get("tool_name") or data.get("name") or "tool"),
+                text=str(params) if params else None,
                 raw=data,
             )
-        if ev_type in ("message", "assistant", "content"):
+        if ev_type == "tool_result":
+            out = data.get("output") or data.get("result") or ""
+            snippet = str(out)
+            if len(snippet) > 400:
+                snippet = snippet[:400] + "…"
+            is_err = str(data.get("status") or "").lower() == "error" or bool(data.get("is_error"))
+            return NormalizedEvent(
+                kind="tool_call",
+                session_id=session_id,
+                subtype="completed",
+                tool_name=str(data.get("tool_name") or data.get("tool_id") or "tool_result"),
+                text=snippet or None,
+                is_error=is_err,
+                raw=data,
+            )
+        if ev_type == "message":
+            # Ignore echoed user prompt messages so they never overwrite assistant output
+            if role == "user":
+                return None
             return NormalizedEvent(
                 kind="assistant_message",
                 session_id=session_id,
+                subtype="delta" if data.get("delta") else None,
+                text=data.get("content") or data.get("text"),
+                raw=data,
+            )
+        if ev_type in ("assistant", "content"):
+            return NormalizedEvent(
+                kind="assistant_message",
+                session_id=session_id,
+                subtype="delta" if data.get("delta") else None,
                 text=data.get("text") or data.get("content"),
                 raw=data,
             )
         if ev_type in ("result", "done", "turn_complete"):
+            status = str(data.get("status") or "").lower()
+            is_error = status in ("error", "failed") or bool(data.get("is_error"))
+            usage = data.get("stats") or data.get("usage")
+            err_msg = None
+            if is_error:
+                err_obj = data.get("error") or data.get("message") or "Gemini CLI reported error"
+                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
             return NormalizedEvent(
-                kind="result",
+                kind="error" if is_error else "result",
                 session_id=session_id,
-                text=data.get("result") or data.get("text"),
-                usage=data.get("usage") if isinstance(data.get("usage"), dict) else None,
+                subtype=status or ev_type,
+                text=err_msg if is_error else (data.get("result") or data.get("text")),
+                is_error=is_error,
+                usage=usage if isinstance(usage, dict) else None,
                 raw=data,
             )
         if ev_type == "error":
+            err_obj = data.get("error") or data.get("message") or stripped
+            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
             return NormalizedEvent(
                 kind="error",
                 session_id=session_id,
-                text=str(data.get("error") or data.get("message") or stripped),
+                text=err_msg,
                 is_error=True,
                 raw=data,
             )
@@ -173,9 +266,9 @@ class GeminiAdapter(BaseAgentAdapter):
             agent=self.name,
             available=rc_v == 0,
             authenticated=authenticated,
-            version=version,
+            version=f"gemini-cli {version}" if version and not version.lower().startswith("gemini") else version,
             executable=" ".join(exe),
-            auth_detail="Gemini credentials detected" if authenticated else "Run `gemini` to sign in",
+            auth_detail="Gemini CLI credentials detected" if authenticated else "Run `gemini` to sign in",
             error=err_v if rc_v != 0 else None,
             description=self.description,
         )

@@ -161,6 +161,7 @@
   .badge.codex { background: rgba(16, 185, 129, 0.2); color: #34d399; }
   .badge.cursor { background: rgba(56, 189, 248, 0.2); color: #38bdf8; }
   .badge.claude { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+  .badge.kimi { background: rgba(236, 72, 153, 0.2); color: #f472b6; }
   .badge.gemini { background: rgba(168, 85, 247, 0.2); color: #c084fc; }
   .badge.running { background: rgba(56, 189, 248, 0.22); color: #38bdf8; }
   .badge.completed { background: rgba(16, 185, 129, 0.22); color: #34d399; }
@@ -347,6 +348,18 @@
   .task-item { position: relative; padding-right: 38px; }
   .task-delete { position: absolute; top: 8px; right: 6px; }
   button:disabled { opacity: .5; cursor: wait; }
+  .btn.autopilot { background: rgba(168, 85, 247, 0.22); border-color: rgba(168, 85, 247, 0.55); color: #d8b4fe; }
+  .btn.gemini-desk { background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
+  .routing-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(168,85,247,0.1); border: 1px solid rgba(168,85,247,0.35); margin-bottom: 10px; font-size: 11.5px; align-items: center; }
+  .wf-list { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .wf-chip { background: var(--bg-secondary); border: 1px solid var(--border-color); color: var(--text-primary); border-radius: 6px; padding: 5px 9px; font-size: 11.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+  .wf-chip.active { border-color: #a855f7; background: rgba(168,85,247,0.18); }
+  .step-card { background: var(--bg-secondary); border: 1px solid var(--border-color); border-left: 3px solid var(--border-color); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+  .step-card.running { border-left-color: #38bdf8; }
+  .step-card.completed { border-left-color: #10b981; }
+  .step-card.failed { border-left-color: #ef4444; }
+  .step-card.skipped { border-left-color: #94a3b8; opacity: 0.75; }
+  .wf-log-list { font-family: var(--mono); font-size: 11px; max-height: 150px; overflow-y: auto; background: rgba(0,0,0,0.25); border-radius: 6px; padding: 8px; }
 </style>
 </head>
 <body>
@@ -357,8 +370,10 @@
       <span id="status-summary" style="font-size:11px;font-weight:400;color:var(--text-secondary)">Loading...</span>
     </div>
     <div class="health-bar" id="health-bar"></div>
-    <div style="display:flex;gap:6px">
-      <button class="btn primary" id="open-dispatch-btn">+ 派发新任务</button>
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+      <button class="btn autopilot" id="open-autopilot-btn" title="Codex自动出大纲 → Codex编程 + Gemini搜索/文本（0主控Token）">🤖 自动规划执行</button>
+      <button class="btn gemini-desk" id="open-gemini-desk-btn" style="display:none" title="启动本机 Gemini 桌面版应用">✨ Gemini 桌面版</button>
+      <button class="btn primary" id="open-dispatch-btn">+ 派发单任务</button>
     </div>
   </div>
 
@@ -368,8 +383,10 @@
       <div class="filter-bar" id="filter-bar">
         <button class="filter-chip active" data-agent="all">全部</button>
         <button class="filter-chip" data-agent="codex">Codex</button>
+        <button class="filter-chip" data-agent="gemini">Gemini</button>
         <button class="filter-chip" data-agent="cursor">Cursor</button>
         <button class="filter-chip" data-agent="claude">Claude</button>
+        <button class="filter-chip" data-agent="kimi">Kimi</button>
       </div>
       <div class="task-controls">
         <button class="btn task-action" id="clean-tasks-btn">🗑️ 清理陈旧任务</button>
@@ -380,6 +397,7 @@
 
     <div class="main">
       <div class="tabs">
+        <button class="tab" data-tab="autopilot">0. 🤖 自动规划流水线</button>
         <button class="tab active" data-tab="command">1. 主控如何命令 (Command)</button>
         <button class="tab" data-tab="stream">2. 实时运行过程 (Live Stream)</button>
         <button class="tab" data-tab="diff">3. 代码变更 (Git Diff)</button>
@@ -408,6 +426,7 @@
           <option value="codex">OpenAI Codex CLI (codex)</option>
           <option value="cursor">Cursor CLI (cursor)</option>
           <option value="claude">Claude Code CLI (claude)</option>
+          <option value="kimi">Kimi Code CLI (kimi)</option>
           <option value="gemini">Gemini CLI (gemini)</option>
           <option value="mock">Mock Agent (offline test)</option>
         </select>
@@ -431,6 +450,61 @@
       <div style="display:flex;justify-content:flex-end;gap:8px">
         <button class="btn" id="cancel-modal-btn">取消</button>
         <button class="btn primary" id="submit-dispatch-btn">立即派发并监控</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="autopilot-modal">
+    <div class="modal">
+      <div class="row-between" style="margin-bottom:10px">
+        <strong style="font-size:14px">🤖 启动全自动规划与分工流水线（Host Autopilot）</strong>
+        <button class="btn" id="close-ap-modal-btn">✕</button>
+      </div>
+      <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:10px;line-height:1.5">
+        <strong>Codex</strong> 先规划任务大纲并评估难度：<strong>仅最难的核心编程</strong>交给 <strong>Codex</strong>，常规编程灵活分配给 <strong>Kimi / Cursor / Claude</strong>，<strong>网页搜索/文本调研</strong>分配给 <strong>Gemini</strong>，全程零反重力主控 Token 消耗。
+      </div>
+      <div class="form-row">
+        <label>任务标题（可选）</label>
+        <input id="ap-title" placeholder="例如：调研最新框架文档并实现模块代码" />
+      </div>
+      <div class="form-row">
+        <label>整体任务目标（自然语言描述即可）</label>
+        <textarea id="ap-goal" rows="4" placeholder="描述你想完成什么，例如：先联网调研 XXX 最新 API 规范并整理中文文档，然后编写对应 Python 实现和单元测试..."></textarea>
+      </div>
+      <div class="row-between" style="gap:8px">
+        <div class="form-row" style="flex:1">
+          <label>常规编程分配（最难默认归 Codex）</label>
+          <select id="ap-coding">
+            <option value="auto" selected>灵活自动（Kimi/Cursor/Claude，最难归Codex）</option>
+            <option value="kimi">固定 Kimi Code</option>
+            <option value="cursor">固定 Cursor</option>
+            <option value="claude">固定 Claude Code</option>
+            <option value="codex">全部用 Codex</option>
+          </select>
+        </div>
+        <div class="form-row" style="flex:1">
+          <label>搜索/文本 Agent</label>
+          <select id="ap-research">
+            <option value="gemini" selected>Gemini（默认搜索/文本）</option>
+            <option value="kimi">Kimi Code</option>
+            <option value="codex">Codex</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <label>默认沙箱权限</label>
+        <select id="ap-sandbox">
+          <option value="workspace-write" selected>✍️ workspace-write（允许编码修改工作区）</option>
+          <option value="read-only">🔒 read-only（仅只读调研与规划）</option>
+        </select>
+      </div>
+      <div class="form-row" style="display:flex;align-items:center;gap:8px">
+        <input type="checkbox" id="ap-auto-exec" checked style="width:auto" />
+        <label for="ap-auto-exec" style="margin:0;color:var(--text-primary)">大纲生成后直接全自动执行（取消勾选则先生成大纲等你点批准）</label>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+        <button class="btn" id="cancel-ap-modal-btn">取消</button>
+        <button class="btn autopilot" id="submit-ap-btn">🚀 启动自动规划</button>
       </div>
     </div>
   </div>
@@ -470,10 +544,12 @@
       "-C":"将工作目录切换到", "--cwd":"指定工作目录", "--workspace":"指定项目工作目录",
       "-o":"将最终回复保存到文件", "--output-last-message":"将最终回复保存到文件",
       "-s":"指定沙箱权限", "--sandbox":"指定沙箱权限或开关",
-      "--resume":"恢复此前的会话", "--output-format":"指定过程输出格式",
+      "--resume":"恢复此前的会话", "-S":"恢复此前的 Kimi 会话", "--session":"恢复此前的会话",
+      "--output-format":"指定过程输出格式", "--prompt":"将任务指令直接交给子 Agent 执行",
       "-m":"选择模型", "--model":"选择模型", "--color":"设置终端彩色输出",
       "--output-schema":"按指定 JSON 结构返回结果", "--permission-mode":"指定操作授权模式",
       "--approval-mode":"指定自动审批方式", "--mode":"选择执行模式",
+      "--add-dir":"附加可访问的工作目录",
       "--config":"传入配置项", "--allowedTools":"指定允许使用的工具"
     };
     const flags = {
@@ -483,6 +559,8 @@
       "--dangerously-bypass-approvals-and-sandbox":"跳过审批并关闭沙箱限制，以完全权限执行",
       "--dangerously-skip-permissions":"跳过工具操作的权限确认",
       "--yolo":"自动批准工具操作，具体可用权限由 CLI 配置决定",
+      "--auto":"自动执行所有操作，无需逐项确认",
+      "--plan":"以规划模式启动",
       "--force":"允许 CLI 无需逐项确认就执行操作",
       "--trust":"将当前工作目录标记为可信目录",
       "--skip-git-repo-check":"允许在未初始化 Git 的目录执行任务",
@@ -509,7 +587,7 @@
         if (eq < 0 && value !== undefined) { rows.skip = i + 2; shown += " " + value; }
         explanation = values[key] + "：" + (value === undefined ? "缺少参数值" : valueZh(key, String(value)));
       } else if (!positional && key === "-p") {
-        if (t.agent === "gemini") {
+        if (t.agent === "gemini" || t.agent === "kimi") {
           const prompt = argv[i + 1];
           rows.skip = i + 2;
           explanation = "将下一项任务指令直接交给子 Agent 执行";
@@ -557,7 +635,8 @@
     const content = raw.message?.content || [];
     const block = Array.isArray(content) ? content.find(b => b.type === "tool_use") : null;
     const cursorTool = raw.tool_call && Object.values(raw.tool_call)[0];
-    const input = item.command || block?.input || raw.parameters || raw.arguments || raw.input || cursorTool?.args || cursorTool?.input || "";
+    const kimiTool = Array.isArray(raw.tool_calls) && raw.tool_calls[0]?.function;
+    const input = item.command || block?.input || kimiTool?.arguments || raw.parameters || raw.arguments || raw.input || cursorTool?.args || cursorTool?.input || "";
     const command = typeof input === "string" ? input : input.command || input.cmd || "";
     const source = [ev.tool_name || "", item.type || "", ev.text || "", command].join(" ");
     const patterns = [
@@ -612,7 +691,7 @@
     events.forEach(e => {
       if (e.subtype === "dispatch") turn++;
       if (!(e.kind in counts)) return;
-      const raw = e.raw || {}, id = raw.item?.id || raw.call_id || raw.tool_call_id || raw.id;
+      const raw = e.raw || {}, id = raw.item?.id || raw.tool_calls?.[0]?.id || raw.call_id || raw.tool_call_id || raw.id;
       if (id) { const key = JSON.stringify([turn,e.kind,id]); if (seen.has(key)) return; seen.add(key); }
       else {
         const key = JSON.stringify([turn,e.kind,e.tool_name || null]);
@@ -638,6 +717,11 @@
   const state = {
     selectedTaskId: null,
     selectedTask: null,
+    selectedWorkflowId: null,
+    selectedWorkflow: null,
+    workflows: [],
+    routing: { planner: "codex", coding: "codex", web_search: "gemini", text: "gemini" },
+    geminiDesktopAvailable: false,
     events: [],
     diff: "",
     stderr: "",
@@ -780,12 +864,18 @@
     try {
       const q = new URLSearchParams();
       if (state.selectedTaskId) q.set("taskId", state.selectedTaskId);
+      if (state.selectedWorkflowId) q.set("workflowId", state.selectedWorkflowId);
       if (forceHealth) q.set("refreshHealth", "1");
       const data = await apiCall(`/api/state?${q.toString()}`, "GET");
       if (state.deleting || version !== state.refreshVersion) return;
       state.tasks = data.tasks || [];
       state.selectedTask = data.selectedTask || null;
       state.selectedTaskId = data.selectedTaskId || null;
+      state.workflows = data.workflows || [];
+      state.selectedWorkflow = data.selectedWorkflow || null;
+      state.selectedWorkflowId = data.selectedWorkflowId || null;
+      if (data.routing) state.routing = data.routing;
+      state.geminiDesktopAvailable = !!data.geminiDesktopAvailable;
       state.events = data.events || [];
       state.diff = data.diff || "";
       state.stderr = data.stderr || "";
@@ -808,6 +898,7 @@
     }
 
     document.getElementById("stop-btn").style.display = t?.status === "running" ? "inline-block" : "none";
+    document.getElementById("open-gemini-desk-btn").style.display = state.geminiDesktopAvailable ? "inline-block" : "none";
 
     // Health bar
     document.getElementById("health-bar").innerHTML = (state.health || []).map((h) => {
@@ -821,12 +912,150 @@
     renderMainTab();
   }
 
+  function wfStatusZh(st) {
+    return ({
+      pending: "等待规划",
+      planning: "Codex 正在规划大纲",
+      awaiting_approval: "大纲就绪 · 等待批准",
+      running: "Host 全自动执行中",
+      completed: "全流程已完成",
+      failed: "部分步骤失败",
+      cancelled: "已终止"
+    })[st] || st;
+  }
+
+  function categoryZh(cat) {
+    return ({
+      web_search: "🌐 网页搜索",
+      research: "🔎 资料调研",
+      text: "📝 文本/文档",
+      coding: "💻 编程开发",
+      testing: "🧪 测试验证",
+      review: "🔍 代码审查"
+    })[cat] || cat;
+  }
+
+  function renderAutopilotTab(box) {
+    const r = state.routing || {};
+    const wf = state.selectedWorkflow;
+    const normalLabel = (r.coding || "auto") === "auto" ? "灵活(kimi/cursor/claude)" : r.coding;
+    const diffZh = (d) => ({ hard: "🔥 高难核心", normal: "⚡ 常规", easy: "🌿 轻量" }[d] || "⚡ 常规");
+    const routingHtml = `
+      <div class="routing-bar">
+        <strong>🤖 当前灵活分工策略：</strong>
+        <span class="pill">大纲规划: ${esc(r.planner || "codex")}</span>
+        <span class="pill">🔥 最难编程: ${esc(r.coding_hard || "codex")}</span>
+        <span class="pill">⚡ 常规编程: ${esc(normalLabel)}</span>
+        <span class="pill">🌐 搜索/文本: ${esc(r.web_search || "gemini")}</span>
+        <span class="pill">💬 沟通: Antigravity 主控</span>
+      </div>
+    `;
+    const wfListHtml = state.workflows.length ? `
+      <div class="wf-list">
+        ${state.workflows.map((w) => `
+          <button class="wf-chip ${w.workflow_id === state.selectedWorkflowId ? "active" : ""}" data-wf-id="${esc(w.workflow_id)}">
+            <span class="badge ${esc(w.status === "planning" || w.status === "awaiting_approval" ? "running" : w.status)}">${esc(wfStatusZh(w.status))}</span>
+            <span>${esc((w.title || w.goal || w.workflow_id).slice(0, 26))}</span>
+          </button>
+        `).join("")}
+      </div>
+    ` : "";
+
+    if (!wf) {
+      box.innerHTML = routingHtml + `
+        <div class="card">
+          <div class="card-h"><span>尚无自动规划流水线</span></div>
+          <p style="margin:6px 0;color:var(--text-secondary)">点击右上角 <strong>「🤖 自动规划执行」</strong>，只需输入一句任务目标，Host 会先自动让 <strong>Codex</strong> 出大纲，再自动把编程分给 <strong>Codex</strong>、把网页搜索/文本分给 <strong>Gemini</strong>，全程零反重力主控 Token 消耗。</p>
+        </div>
+      `;
+      return;
+    }
+
+    const doneCount = (wf.steps || []).filter((s) => s.status === "completed").length;
+    const totalCount = (wf.steps || []).length;
+    const stepsHtml = (wf.steps || []).map((s, idx) => `
+      <div class="step-card ${esc(s.status)}">
+        <div class="row-between">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <strong>${idx + 1}. ${esc(s.title)}</strong>
+            <span class="pill">${esc(categoryZh(s.category))}</span>
+            <span class="pill">${esc(diffZh(s.difficulty))}</span>
+            <span class="badge ${esc(s.agent)}">${esc(s.agent)}</span>
+            <span class="badge ${esc(s.status)}">${esc(statusZh(s.status))}</span>
+            ${s.duration_ms != null ? `<span style="font-size:11px;color:var(--text-secondary)">${(s.duration_ms/1000).toFixed(1)}s</span>` : ""}
+          </div>
+          ${s.task_id ? `<button class="btn task-action jump-task-btn" data-task-id="${esc(s.task_id)}">查看实时流 →</button>` : ""}
+        </div>
+        ${s.routing_note ? `<div style="font-size:11px;color:#fbbf24;margin-top:4px">↳ ${esc(s.routing_note)}</div>` : ""}
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:6px;white-space:pre-wrap">${esc(s.prompt)}</div>
+        ${s.summary_zh ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(16,185,129,0.1);font-size:12px;white-space:pre-wrap"><strong>中文结果：</strong>${esc(s.summary_zh)}</div>` : ""}
+        ${s.error ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(239,68,68,0.12);color:#fca5a5;font-size:11.5px">${esc(s.error)}</div>` : ""}
+      </div>
+    `).join("");
+
+    const logsHtml = (wf.logs || []).slice(-20).map((l) => `<div>[${esc((l.timestamp || "").slice(11, 19))}] ${esc(l.message)}</div>`).join("");
+
+    box.innerHTML = `
+      ${routingHtml}
+      ${wfListHtml}
+      <div class="card zh-card">
+        <div class="row-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
+          <div>
+            <h3 style="margin:0">🤖 ${esc(wf.title || wf.workflow_id)}</h3>
+            <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px">
+              编号：<code>${esc(wf.workflow_id)}</code> · 状态：<strong>${esc(wfStatusZh(wf.status))}</strong> · 进度：${doneCount}/${totalCount} 步
+              ${wf.duration_ms != null ? ` · 总耗时：${(wf.duration_ms/1000).toFixed(1)} 秒` : ""}
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${wf.planner_task_id ? `<button class="btn jump-task-btn" data-task-id="${esc(wf.planner_task_id)}">📋 看 Codex 规划过程</button>` : ""}
+            ${wf.status === "awaiting_approval" ? `<button class="btn primary wf-act-btn" data-act="approve">✅ 批准并全自动执行</button>` : ""}
+            ${wf.status === "failed" || wf.status === "cancelled" ? `<button class="btn primary wf-act-btn" data-act="retry">🔁 重试失败步骤</button>` : ""}
+            ${wf.status === "planning" || wf.status === "running" ? `<button class="btn danger wf-act-btn" data-act="stop">⏹ 终止工作流</button>` : ""}
+            <button class="btn wf-act-btn" data-act="delete">🗑️ 删除</button>
+          </div>
+        </div>
+        <div class="zh-text"><strong>任务目标：</strong>${esc(wf.goal)}
+${wf.plan_summary_zh ? `\n<strong>Codex 大纲总览：</strong>${esc(wf.plan_summary_zh)}` : ""}</div>
+      </div>
+      ${stepsHtml || `<div class="card" style="color:var(--text-secondary)">Codex 正在分析需求并生成任务大纲，请稍候…</div>`}
+      ${logsHtml ? `<details class="card raw-details"><summary>展开 Host 自动化调度日志（最近 ${(wf.logs || []).length} 条）</summary><div class="wf-log-list">${logsHtml}</div></details>` : ""}
+    `;
+
+    box.querySelectorAll(".wf-chip").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.selectedWorkflowId = el.getAttribute("data-wf-id");
+        pollState();
+      });
+    });
+    box.querySelectorAll(".jump-task-btn").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.selectedTaskId = el.getAttribute("data-task-id");
+        state.activeTab = "stream";
+        document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-tab") === "stream"));
+        pollState();
+      });
+    });
+    box.querySelectorAll(".wf-act-btn").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const act = el.getAttribute("data-act");
+        await apiCall("/api/workflow-action", "POST", { action: act, workflowId: wf.workflow_id });
+        if (act === "delete") state.selectedWorkflowId = null;
+        pollState();
+      });
+    });
+  }
+
   function renderMainTab() {
     const box = document.getElementById("main-content");
     rememberDetails(box);
+    if (state.activeTab === "autopilot") {
+      renderAutopilotTab(box);
+      return;
+    }
     const t = state.selectedTask;
     if (!t) {
-      box.innerHTML = `<div style="padding:20px;color:var(--text-secondary)">请在左侧选择一个任务或点击右上角「+ 派发新任务」。</div>`;
+      box.innerHTML = `<div style="padding:20px;color:var(--text-secondary)">请在左侧选择一个任务，或点击右上角「🤖 自动规划执行」/「+ 派发单任务」。</div>`;
       return;
     }
 
@@ -959,6 +1188,44 @@
       document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-tab") === "stream"));
     }
     pollState();
+  });
+
+  const apModal = document.getElementById("autopilot-modal");
+  document.getElementById("open-autopilot-btn").addEventListener("click", () => { apModal.style.display = "flex"; });
+  document.getElementById("close-ap-modal-btn").addEventListener("click", () => { apModal.style.display = "none"; });
+  document.getElementById("cancel-ap-modal-btn").addEventListener("click", () => { apModal.style.display = "none"; });
+  document.getElementById("submit-ap-btn").addEventListener("click", async () => {
+    const goal = document.getElementById("ap-goal").value.trim();
+    if (!goal) return;
+    const title = document.getElementById("ap-title").value.trim();
+    const sandbox = document.getElementById("ap-sandbox").value;
+    const codingAgent = document.getElementById("ap-coding").value;
+    const researchAgent = document.getElementById("ap-research").value;
+    const autoExecute = document.getElementById("ap-auto-exec").checked;
+    apModal.style.display = "none";
+    document.getElementById("ap-goal").value = "";
+    const res = await apiCall("/api/autopilot", "POST", {
+      goal, title, sandbox, codingAgent, researchAgent, autoExecute
+    });
+    if (res?.workflow_id) {
+      state.selectedWorkflowId = res.workflow_id;
+    }
+    state.activeTab = "autopilot";
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-tab") === "autopilot"));
+    pollState();
+  });
+
+  document.getElementById("open-gemini-desk-btn").addEventListener("click", async () => {
+    try {
+      const res = await apiCall("/api/open-gemini-desktop", "POST", {});
+      state.noticeError = !res.ok;
+      state.notice = res.message || "已尝试打开 Gemini 桌面版";
+      render();
+    } catch (err) {
+      state.noticeError = true;
+      state.notice = "启动 Gemini 桌面版失败：" + (err.message || String(err));
+      render();
+    }
   });
 
   pollState(true);

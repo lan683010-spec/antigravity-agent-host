@@ -87,6 +87,7 @@ def reply_summary_zh(reply: str | None) -> str:
         (r"\b(?:permission denied|access denied)\b", "操作因权限不足被拒绝。"),
         (r"\b(?:file not found|no such file or directory)\b", "未找到所需的文件或目录。"),
         (r"\b(?:timed out|timeout)\b", "操作超时，未能在规定时间内完成。"),
+        (r"\b(?:usage limit|rate limit|quota exceeded|resource_exhausted|429)\b", "该 Agent 的使用额度或调用频率已达上限。"),
     ):
         if "有测试通过" in meaning and re.search(r"\b(?:not|no|never|0)\b", prose, re.I):
             continue
@@ -111,7 +112,8 @@ def event_counts(events: list[dict[str, Any]]) -> tuple[int, int]:
             continue
         raw = event.get("raw") or {}
         item = raw.get("item") or {}
-        identity = item.get("id") or raw.get("call_id") or raw.get("tool_call_id") or raw.get("id")
+        kimi_tc = raw.get("tool_calls")[0] if isinstance(raw.get("tool_calls"), list) and raw.get("tool_calls") and isinstance(raw.get("tool_calls")[0], dict) else {}
+        identity = item.get("id") or kimi_tc.get("id") or raw.get("call_id") or raw.get("tool_call_id") or raw.get("id")
         if identity:
             key = (turn, kind, str(identity))
             if key in seen:
@@ -220,8 +222,13 @@ class AgentRunner:
             effective_cwd = worktree_path
 
         final_msg_path = self.store.final_message_path(task_id)
+        effective_prompt = (
+            request.prompt
+            if request.output_schema
+            else request.prompt + ZH_REPLY_INSTRUCTION
+        )
         cmd = adapter.build_run_command(
-            replace(request, prompt=request.prompt + ZH_REPLY_INSTRUCTION),
+            replace(request, prompt=effective_prompt),
             effective_cwd=effective_cwd,
             final_message_path=final_msg_path,
         )
@@ -580,6 +587,7 @@ class AgentRunner:
         timer.start()
 
         last_assistant_text: str | None = None
+        delta_chunks: list[str] = []
         result_text: str | None = None
         last_error: str | None = None
         saw_error_event = False
@@ -601,7 +609,15 @@ class AgentRunner:
                     meta.model = event.model
 
                 if event.kind == "assistant_message" and event.text:
-                    last_assistant_text = event.text
+                    if event.subtype == "delta":
+                        delta_chunks.append(event.text)
+                        last_assistant_text = "".join(delta_chunks)
+                    else:
+                        delta_chunks.clear()
+                        last_assistant_text = event.text
+                elif event.kind == "tool_call":
+                    # Reset delta buffer on new tool call so final turn response stays clean
+                    delta_chunks.clear()
                 elif event.kind == "result":
                     if event.text:
                         result_text = event.text

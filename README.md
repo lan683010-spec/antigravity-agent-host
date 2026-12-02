@@ -2,10 +2,11 @@
 
 **Agent Host** 是面向反重力 **Antigravity** 的多 Agent 协同插件，灵感来自 `BytePioneer-AI/codex-host` 与 `zetbrush/multiagents`。它让主控统一调度外部 CLI 编程助手，并通过可视化控制台查看指令、运行过程、代码变更和最终结果。
 
-支持 **OpenAI Codex CLI**、**Cursor CLI**、**Claude Code**、**Gemini CLI**，也支持通过本地 `custom_agents.json` 或 `register_custom_agent` MCP 工具注册自定义 CLI 扩展。内置 `mock` 适配器可用于离线流程验证。
+支持 **OpenAI Codex CLI**、**Cursor CLI**、**Claude Code**、**Kimi Code CLI**、**Gemini CLI**，也支持通过本地 `custom_agents.json` 或 `register_custom_agent` MCP 工具注册自定义 CLI 扩展。内置 `mock` 适配器可用于离线流程验证。
 
 ## 核心功能
 
+- **🤖 自动任务规划与灵活分级分工（Host Autopilot，省 Token）**：只需下达一次高层目标（或在全局/侧栏面板零主控 Token 直接启动），Host 本地后台引擎自动执行完整流水线：**Codex 先生成带难度评级（`hard`/`normal`/`easy`）的结构化任务大纲 → 仅最难核心编程交给 Codex，常规编程灵活分配给 Kimi / Cursor / Claude，网页搜索与文本整理交给 Gemini**，支持并行波次、上游输出自动传递给下游、额度上限自动故障转移、以及“先看大纲再批准”模式。
 - **简体中文自然语言翻译与解读**：为主控指令、实时运行流和最终结果提供通俗中文说明，同时保留原始命令、事件与回复以便核对。当前使用离线规则解释常见命令和事件，并优先提取 Agent 按要求生成的中文回复；无法可靠翻译的内容会明确提示并保留原文。
 - **按 Agent 分组的任务列表**：左侧按 Agent 展示任务，支持折叠与展开，便于切换和查看多个助手的进展。
 - **任务删除与陈旧任务清理**：支持永久删除单个任务，以及按 Agent 或全局批量清理已结束的任务；批量清理保留运行中的任务。

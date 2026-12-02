@@ -2,6 +2,7 @@
 .agent-runs/
 runs_roots.json
 custom_agents.json
+routing.json
 
 # Python caches and bytecode
 __pycache__/

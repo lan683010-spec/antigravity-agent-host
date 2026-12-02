@@ -1,0 +1,1082 @@
+"""Host-side autonomous task planning & multi-agent workflow engine.
+
+Architecture:
+1. Antigravity (Main Agent) only communicates with the user and triggers ONE call
+   (or the user launches directly from the Agent Host Sidecar UI with 0 main-agent tokens).
+2. Codex (`codex`) acts as the Planner: produces a structured JSON Task Outline (DAG).
+3. Host automatically assigns & executes every step by role:
+   - Coding / Refactoring / Testing / Review -> `codex`
+   - Web Search / Research / Text & Documentation -> `gemini` (Gemini CLI, same models as Gemini Desktop)
+   - Supports automatic fallback, upstream-to-downstream context passing, parallel waves,
+     step retries, pause/approve gate, and plain-language Simplified Chinese reporting.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from agentctl.adapters import get_adapter
+from agentctl.core.runner import AgentRunner, kill_process_tree, reply_summary_zh
+from agentctl.core.store import RunStore, get_known_runs_roots, global_plugin_dir
+from agentctl.models import RunRequest, utc_now_iso
+
+WORKFLOWS_DIR_NAME = "_workflows"
+
+DEFAULT_ROLE_ROUTING: dict[str, str] = {
+    "planner": "codex",
+    "coding_hard": "codex",
+    "coding": "auto",
+    "testing": "auto",
+    "review": "auto",
+    "web_search": "gemini",
+    "research": "gemini",
+    "text": "gemini",
+}
+
+DIFFICULTY_ZH: dict[str, str] = {
+    "hard": "🔥 高难核心",
+    "normal": "⚡ 常规",
+    "easy": "🌿 轻量",
+}
+
+FLEXIBLE_CODING_POOL: tuple[str, ...] = ("kimi", "cursor", "claude")
+
+CATEGORY_ZH: dict[str, str] = {
+    "web_search": "🌐 网页搜索",
+    "research": "🔎 资料调研",
+    "text": "📝 文本/文档撰写",
+    "coding": "💻 编程开发",
+    "testing": "🧪 测试验证",
+    "review": "🔍 代码审查",
+}
+
+WORKFLOW_STATUS_ZH: dict[str, str] = {
+    "pending": "等待规划",
+    "planning": "Codex 正在规划任务大纲",
+    "awaiting_approval": "大纲已生成，等待人工批准",
+    "running": "Host 正在全自动执行各子任务",
+    "completed": "全流程已自动完成",
+    "failed": "部分步骤执行失败",
+    "cancelled": "已手动终止",
+}
+
+PLAN_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "summary_zh": {
+            "type": "string",
+            "description": "一句话通俗简体中文，概括整体任务目标与分工策略。",
+        },
+        "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "步骤唯一标识，例如 step_1, step_2。",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "简短清晰的简体中文步骤标题。",
+                    },
+                    "category": {
+                        "type": "string",
+                        "enum": [
+                            "web_search",
+                            "research",
+                            "text",
+                            "coding",
+                            "testing",
+                            "review",
+                        ],
+                    },
+                    "difficulty": {
+                        "type": "string",
+                        "enum": ["hard", "normal", "easy"],
+                        "description": "任务难度评级：仅最难的核心算法/复杂架构/疑难底层Bug标为 hard，普通编程/UI/测试/脚本标为 normal 或 easy。",
+                    },
+                    "agent": {
+                        "type": "string",
+                        "enum": ["codex", "gemini", "cursor", "claude", "kimi"],
+                    },
+                    "sandbox": {
+                        "type": "string",
+                        "enum": ["read-only", "workspace-write"],
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "发给该子 Agent 的清晰、自包含的简体中文执行指令。",
+                    },
+                    "acceptance": {
+                        "type": "string",
+                        "description": "该步骤的完成标准（简体中文）。",
+                    },
+                },
+                "required": [
+                    "id",
+                    "title",
+                    "category",
+                    "difficulty",
+                    "agent",
+                    "sandbox",
+                    "depends_on",
+                    "prompt",
+                    "acceptance",
+                ],
+            },
+        },
+    },
+    "required": ["summary_zh", "steps"],
+}
+
+
+def routing_config_path() -> Path:
+    return global_plugin_dir() / "routing.json"
+
+
+def load_role_routing(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    routing = dict(DEFAULT_ROLE_ROUTING)
+    cfg = routing_config_path()
+    if cfg.is_file():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if k in routing and isinstance(v, str) and v.strip():
+                        routing[k] = v.strip().lower()
+        except Exception:
+            pass
+    if overrides:
+        for k, v in overrides.items():
+            if isinstance(v, str) and v.strip():
+                routing[k] = v.strip().lower()
+    return routing
+
+
+def save_role_routing(routing: dict[str, str]) -> dict[str, str]:
+    merged = load_role_routing(routing)
+    cfg = routing_config_path()
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    return merged
+
+
+def generate_workflow_id() -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    suffix = secrets.token_hex(3)
+    return f"wf-{stamp}-{suffix}"
+
+
+@dataclass
+class WorkflowStep:
+    id: str
+    title: str
+    category: str
+    agent: str
+    sandbox: str
+    prompt: str
+    difficulty: str = "normal"
+    acceptance: str = ""
+    depends_on: list[str] = field(default_factory=list)
+    status: str = "pending"  # pending | running | completed | failed | skipped | cancelled
+    task_id: str | None = None
+    attempts: int = 0
+    started_at: str | None = None
+    finished_at: str | None = None
+    duration_ms: int | None = None
+    summary_zh: str | None = None
+    final_response: str | None = None
+    error: str | None = None
+    routing_note: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "WorkflowStep":
+        valid = {k for k in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in data.items() if k in valid})
+
+
+@dataclass
+class WorkflowState:
+    workflow_id: str
+    goal: str
+    cwd: str
+    status: str  # pending | planning | awaiting_approval | running | completed | failed | cancelled
+    created_at: str
+    updated_at: str
+    title: str | None = None
+    auto_execute: bool = True
+    max_parallel: int = 2
+    max_retries: int = 1
+    default_sandbox: str = "workspace-write"
+    planner_agent: str = "codex"
+    planner_task_id: str | None = None
+    plan_summary_zh: str | None = None
+    routing: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_ROLE_ROUTING))
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    worker_pid: int | None = None
+    duration_ms: int | None = None
+    final_summary_zh: str | None = None
+    error: str | None = None
+    logs: list[dict[str, str]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "WorkflowState":
+        valid = {k for k in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in data.items() if k in valid})
+
+
+class WorkflowStore:
+    """Manages workflow persistence under `<runs_root>/_workflows/<workflow_id>/`."""
+
+    def __init__(self, run_store: RunStore | None = None) -> None:
+        self.run_store = run_store or RunStore()
+        self._lock = threading.Lock()
+
+    def workflows_root(self, runs_root: Path | None = None) -> Path:
+        base = (runs_root or self.run_store.root) / WORKFLOWS_DIR_NAME
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+
+    def resolve_workflow_dir(self, workflow_id: str) -> Path:
+        local = self.workflows_root() / workflow_id
+        if (local / "workflow.json").is_file():
+            return local
+        for root in get_known_runs_roots(self.run_store.root):
+            candidate = root / WORKFLOWS_DIR_NAME / workflow_id
+            if (candidate / "workflow.json").is_file():
+                return candidate
+        local.mkdir(parents=True, exist_ok=True)
+        return local
+
+    def save(self, wf: WorkflowState) -> None:
+        with self._lock:
+            wdir = self.resolve_workflow_dir(wf.workflow_id)
+            wdir.mkdir(parents=True, exist_ok=True)
+            path = wdir / "workflow.json"
+            tmp = path.with_suffix(".json.tmp")
+            wf.updated_at = utc_now_iso()
+            tmp.write_text(
+                json.dumps(wf.to_dict(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+
+    def load(self, workflow_id: str) -> WorkflowState:
+        wdir = self.resolve_workflow_dir(workflow_id)
+        path = wdir / "workflow.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"Workflow '{workflow_id}' not found.")
+        return WorkflowState.from_dict(json.loads(path.read_text(encoding="utf-8")))
+
+    def write_report(self, workflow_id: str, markdown: str) -> Path:
+        wdir = self.resolve_workflow_dir(workflow_id)
+        report_path = wdir / "report.md"
+        report_path.write_text(markdown, encoding="utf-8")
+        return report_path
+
+    def list_workflows(self, limit: int = 25) -> list[WorkflowState]:
+        seen: set[str] = set()
+        out: list[WorkflowState] = []
+        for root in get_known_runs_roots(self.run_store.root):
+            wroot = root / WORKFLOWS_DIR_NAME
+            if not wroot.is_dir():
+                continue
+            for entry in wroot.iterdir():
+                wf_file = entry / "workflow.json"
+                if entry.is_dir() and wf_file.is_file():
+                    try:
+                        wf = WorkflowState.from_dict(
+                            json.loads(wf_file.read_text(encoding="utf-8"))
+                        )
+                        if wf.workflow_id not in seen:
+                            seen.add(wf.workflow_id)
+                            out.append(wf)
+                    except Exception:
+                        continue
+        out.sort(key=lambda w: w.created_at, reverse=True)
+        return out[:limit]
+
+    def delete_workflow(self, workflow_id: str) -> bool:
+        deleted = False
+        for root in get_known_runs_roots(self.run_store.root):
+            wdir = root / WORKFLOWS_DIR_NAME / workflow_id
+            if wdir.is_dir():
+                shutil.rmtree(wdir, ignore_errors=True)
+                deleted = True
+        return deleted
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    """Extract a JSON object from raw planner output (handles fenced code blocks)."""
+    cleaned = text.strip()
+    if cleaned.startswith("{"):
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    fenced = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", cleaned)
+    if fenced:
+        obj = json.loads(fenced.group(1))
+        if isinstance(obj, dict):
+            return obj
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start >= 0 and end > start:
+        obj = json.loads(cleaned[start : end + 1])
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError("Planner output did not contain a valid JSON plan object.")
+
+
+def _check_agent_ready(agent_name: str, cache: dict[str, bool]) -> bool:
+    key = agent_name.strip().lower()
+    if key in cache:
+        return cache[key]
+    try:
+        report = get_adapter(key).health_check()
+        ok = bool(report.available and (report.authenticated is not False))
+    except Exception:
+        ok = False
+    cache[key] = ok
+    return ok
+
+
+_QUOTA_ERROR_RE = re.compile(
+    r"usage limit|rate.?limit|quota|resource_exhausted|\b429\b|credits|billing",
+    re.IGNORECASE,
+)
+
+
+def _is_quota_error(err: str | None) -> bool:
+    return bool(err and _QUOTA_ERROR_RE.search(err))
+
+
+def _pick_failover_agent(
+    current_agent: str,
+    category: str,
+    tried: set[str],
+    health_cache: dict[str, bool],
+) -> str | None:
+    pool = (
+        ["gemini", "kimi", "codex", "cursor", "claude"]
+        if category in ("web_search", "research", "text")
+        else ["codex", "kimi", "cursor", "claude", "gemini"]
+    )
+    for candidate in pool:
+        if candidate != current_agent and candidate not in tried and _check_agent_ready(candidate, health_cache):
+            return candidate
+    return None
+
+
+def _resolve_step_agent(
+    category: str,
+    difficulty: str,
+    suggested_agent: str,
+    routing: dict[str, str],
+    health_cache: dict[str, bool],
+) -> tuple[str, str | None]:
+    """Flexible tiered role routing:
+    - web_search / research / text -> gemini (fallback kimi/codex)
+    - coding/testing/review with difficulty=='hard' -> codex (hardest core work only!)
+    - coding/testing/review with difficulty=='normal'|'easy' -> flexible pool (kimi/cursor/claude)
+      saving Codex quota unless explicitly pinned.
+    """
+    cat = category.strip().lower()
+    diff = (difficulty or "normal").strip().lower()
+    sug = (suggested_agent or "").strip().lower()
+
+    if sug == "mock" or routing.get(cat) == "mock":
+        return "mock", None
+
+    # 1. Web Search / Research / Text -> Gemini
+    if cat in ("web_search", "research", "text"):
+        preferred = routing.get(cat) or "gemini"
+        if preferred == "auto":
+            preferred = "gemini"
+        if _check_agent_ready(preferred, health_cache):
+            note = f"按搜索/文本分工规则分配给 {preferred}" if sug and sug != preferred else None
+            return preferred, note
+        for fb in ("gemini", "kimi", "codex", "claude", "cursor"):
+            if fb != preferred and _check_agent_ready(fb, health_cache):
+                return fb, f"首选 {preferred} 当前不可用，Host 已自动降级改派给 {fb}"
+        return preferred, f"警告：{preferred} 健康检查未通过，仍尝试执行"
+
+    # 2. Hardest core coding -> Codex (or configured coding_hard)
+    if diff == "hard":
+        hard_agent = routing.get("coding_hard") or "codex"
+        if hard_agent == "auto":
+            hard_agent = "codex"
+        if _check_agent_ready(hard_agent, health_cache):
+            note = "🔥 高难核心任务：优先分配给 " + hard_agent
+            return hard_agent, note
+        for fb in ("claude", "kimi", "cursor", "codex"):
+            if fb != hard_agent and _check_agent_ready(fb, health_cache):
+                return fb, f"高难核心主力 {hard_agent} 当前不可用，自动改派给 {fb}"
+        return hard_agent, f"警告：{hard_agent} 健康检查未通过，仍尝试执行"
+
+    # 3. Normal / Easy coding, testing, review -> Flexible non-Codex pool by default!
+    configured = routing.get(cat) or "auto"
+    if configured != "auto":
+        if _check_agent_ready(configured, health_cache):
+            note = f"按指定策略分配给 {configured}" if sug and sug != configured else None
+            return configured, note
+    else:
+        # Respect planner's flexible choice if it's in the non-Codex coding pool
+        if sug in FLEXIBLE_CODING_POOL and _check_agent_ready(sug, health_cache):
+            return sug, f"⚡ 常规/轻量任务：灵活分配给 {sug}（保留 Codex 处理最难内容）"
+        for candidate in FLEXIBLE_CODING_POOL:
+            if _check_agent_ready(candidate, health_cache):
+                note = (
+                    f"⚡ 常规/轻量编程已灵活改派给 {candidate}（保留 Codex 额度仅处理最难核心任务）"
+                    if sug == "codex"
+                    else f"⚡ 常规/轻量任务：灵活分配给 {candidate}"
+                )
+                return candidate, note
+
+    for fb in ("kimi", "cursor", "claude", "codex", "gemini"):
+        if _check_agent_ready(fb, health_cache):
+            return fb, f"自动选用可用编程 Agent：{fb}"
+    return "codex", "警告：未检测到其他可用编程 Agent，回退至 codex"
+
+
+def _build_planner_prompt(goal: str, cwd: str, routing: dict[str, str], default_sandbox: str) -> str:
+    hard_agent = routing.get("coding_hard", "codex")
+    coding_mode = routing.get("coding", "auto")
+    search_agent = routing.get("web_search", "gemini")
+    text_agent = routing.get("text", "gemini")
+    flex_desc = (
+        "按任务特点灵活分配给 **`kimi`**（中文理解与快速实现）、**`cursor`**（IDE 级文件编辑与重构）或 **`claude`**（代码审查与细致改写）"
+        if coding_mode == "auto"
+        else f"分配给 **`{coding_mode}`**"
+    )
+    return (
+        "你是 Antigravity Agent Host 的首席任务规划师（Planner）。\n"
+        "请针对用户的任务目标，制定一份简洁、可执行、无冗余的【多 Agent 任务大纲】并严格按 JSON Schema 输出。\n\n"
+        f"## 用户任务目标\n{goal}\n\n"
+        f"## 工作目录\n{cwd}\n\n"
+        "## 团队分工规则（必须严格遵守，节省高端额度）\n"
+        f"1. **仅最难的核心编程任务**（复杂算法设计、高危跨模块架构重构、疑难并发/底层 Bug 攻关）：将 `difficulty` 标为 `hard`，分配给 **`{hard_agent}`**。\n"
+        f"2. **常规与中低难度编程、UI 调整、脚手架、单元测试、常规代码审查**（`coding`、`testing`、`review`）：将 `difficulty` 标为 `normal` 或 `easy`，不要占用 `{hard_agent}`，请{flex_desc}。\n"
+        f"3. **网页搜索 / 最新资料检索 / 技术调研 / 文本总结 / 文档与文案撰写**（`web_search`、`research`、`text`）：分配给 **`{search_agent}` / `{text_agent}`**。\n"
+        "4. 步骤数量控制在 1~6 个之间，切忌过度拆分；没有先后依赖的步骤请将 `depends_on` 设为空数组以便 Host 并行执行。\n"
+        "5. 每个步骤的 `prompt` 必须自包含、用简体中文清晰写出具体操作对象和预期产出；如果依赖上游步骤，只需说明如何利用上游结果即可（Host 会自动把上游产出注入上下文）。\n"
+        f"6. 只读调研/搜索/审查步骤请将 `sandbox` 设为 `read-only`；需要改写代码或生成文件的步骤请设为 `{default_sandbox if default_sandbox in ('read-only', 'workspace-write') else 'workspace-write'}`。\n"
+        "7. 请保持快速规划（最多做 1~2 次轻量目录检查），直接输出符合 JSON Schema 的最终 JSON，不要输出多余闲聊。"
+    )
+
+
+def format_workflow_summary_zh(wf: WorkflowState) -> str:
+    status_label = WORKFLOW_STATUS_ZH.get(wf.status, wf.status)
+    lines = [
+        f"### 🤖 自动规划工作流报告：`{wf.workflow_id}`",
+        f"- **任务标题**：{wf.title or wf.goal[:60]}",
+        f"- **当前状态**：{status_label}（`{wf.status}`）",
+        f"- **分工策略**：规划=`{wf.planner_agent}` · 高难核心编程=`{wf.routing.get('coding_hard', 'codex')}` · 常规编程=`{'灵活(kimi/cursor/claude)' if wf.routing.get('coding', 'auto') == 'auto' else wf.routing.get('coding')}` · 网页搜索/文本=`{wf.routing.get('web_search', 'gemini')}`",
+        f"- **工作目录**：`{wf.cwd}`",
+    ]
+    if wf.duration_ms is not None:
+        lines.append(f"- **总耗时**：{wf.duration_ms / 1000:.1f} 秒")
+    if wf.plan_summary_zh:
+        lines.append(f"\n#### 📋 Codex 任务大纲总览\n{wf.plan_summary_zh}")
+
+    if wf.steps:
+        lines.append("\n#### 🧩 子任务分配与执行进展")
+        for idx, raw_step in enumerate(wf.steps, 1):
+            st = WorkflowStep.from_dict(raw_step)
+            cat_label = CATEGORY_ZH.get(st.category, st.category)
+            diff_label = DIFFICULTY_ZH.get(st.difficulty, st.difficulty)
+            icon = {
+                "completed": "✅",
+                "running": "⏳",
+                "failed": "❌",
+                "cancelled": "⏹️",
+                "skipped": "⏭️",
+            }.get(st.status, "⬜")
+            dur = f"（{st.duration_ms / 1000:.1f}s）" if st.duration_ms is not None else ""
+            dep = f" | 依赖: {', '.join(st.depends_on)}" if st.depends_on else ""
+            lines.append(
+                f"{idx}. {icon} **{st.title}** [`{st.id}`] — {cat_label} · {diff_label} → 分配给 **`{st.agent}`**{dur}{dep}"
+            )
+            if st.routing_note:
+                lines.append(f"   - *路由说明*：{st.routing_note}")
+            if st.task_id:
+                lines.append(f"   - *关联子任务*：`{st.task_id}`")
+            if st.summary_zh:
+                snippet = st.summary_zh.replace("\n", " ").strip()
+                lines.append(f"   - *中文结果*：{snippet[:260]}{'…' if len(snippet) > 260 else ''}")
+            elif st.error:
+                lines.append(f"   - *失败原因*：{st.error[:240]}")
+
+    if wf.error:
+        lines.append(f"\n#### ⚠️ 异常说明\n{wf.error}")
+
+    return "\n".join(lines)
+
+
+class WorkflowEngine:
+    """Autonomous multi-agent planner & executor hosted directly inside Agent Host."""
+
+    def __init__(self, run_store: RunStore | None = None) -> None:
+        self.run_store = run_store or RunStore()
+        self.runner = AgentRunner(self.run_store)
+        self.wf_store = WorkflowStore(self.run_store)
+
+    def _log(self, wf: WorkflowState, message: str) -> None:
+        wf.logs.append({"timestamp": utc_now_iso(), "message": message})
+        if len(wf.logs) > 200:
+            wf.logs = wf.logs[-200:]
+        self.wf_store.save(wf)
+
+    def create_workflow(
+        self,
+        *,
+        goal: str,
+        cwd: str,
+        title: str | None = None,
+        auto_execute: bool = True,
+        default_sandbox: str = "workspace-write",
+        max_parallel: int = 2,
+        max_retries: int = 1,
+        routing_overrides: dict[str, str] | None = None,
+    ) -> WorkflowState:
+        cwd_path = Path(cwd).expanduser().resolve()
+        if not cwd_path.is_dir():
+            raise FileNotFoundError(f"Working directory does not exist: {cwd_path}")
+
+        routing = load_role_routing(routing_overrides)
+        now = utc_now_iso()
+        wf = WorkflowState(
+            workflow_id=generate_workflow_id(),
+            goal=goal.strip(),
+            cwd=str(cwd_path),
+            status="pending",
+            created_at=now,
+            updated_at=now,
+            title=(title or goal.strip().splitlines()[0][:50]),
+            auto_execute=auto_execute,
+            max_parallel=max(1, min(int(max_parallel), 4)),
+            max_retries=max(0, min(int(max_retries), 3)),
+            default_sandbox=default_sandbox,
+            planner_agent=routing.get("planner", "codex"),
+            routing=routing,
+        )
+        self.wf_store.save(wf)
+        return wf
+
+    def start_workflow_async(
+        self,
+        *,
+        goal: str,
+        cwd: str,
+        title: str | None = None,
+        auto_execute: bool = True,
+        default_sandbox: str = "workspace-write",
+        max_parallel: int = 2,
+        max_retries: int = 1,
+        routing_overrides: dict[str, str] | None = None,
+        wait_sec: float = 0.0,
+    ) -> WorkflowState:
+        wf = self.create_workflow(
+            goal=goal,
+            cwd=cwd,
+            title=title,
+            auto_execute=auto_execute,
+            default_sandbox=default_sandbox,
+            max_parallel=max_parallel,
+            max_retries=max_retries,
+            routing_overrides=routing_overrides,
+        )
+        self._spawn_worker(wf.workflow_id, mode="full")
+        if wait_sec > 0:
+            return self.wait_for_workflow(wf.workflow_id, wait_sec=wait_sec)
+        return self.wf_store.load(wf.workflow_id)
+
+    def approve_and_execute_async(self, workflow_id: str, *, wait_sec: float = 0.0) -> WorkflowState:
+        wf = self.wf_store.load(workflow_id)
+        if not wf.steps:
+            raise RuntimeError("工作流尚未生成任何步骤，无法启动执行。")
+        wf.auto_execute = True
+        wf.status = "running"
+        wf.error = None
+        self.wf_store.save(wf)
+        self._spawn_worker(workflow_id, mode="execute")
+        if wait_sec > 0:
+            return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
+        return self.wf_store.load(workflow_id)
+
+    def retry_failed_async(self, workflow_id: str, *, wait_sec: float = 0.0) -> WorkflowState:
+        wf = self.wf_store.load(workflow_id)
+        reset_any = False
+        for s in wf.steps:
+            if s.get("status") in ("failed", "cancelled", "skipped", "running"):
+                s["status"] = "pending"
+                s["error"] = None
+                reset_any = True
+        if not reset_any and wf.status in ("failed", "cancelled"):
+            wf.status = "pending"
+            wf.error = None
+            self.wf_store.save(wf)
+            self._spawn_worker(workflow_id, mode="full")
+        else:
+            wf.status = "running"
+            wf.error = None
+            self.wf_store.save(wf)
+            self._spawn_worker(workflow_id, mode="execute")
+        if wait_sec > 0:
+            return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
+        return self.wf_store.load(workflow_id)
+
+    def stop_workflow(self, workflow_id: str) -> WorkflowState:
+        wf = self.wf_store.load(workflow_id)
+        wf.status = "cancelled"
+        wf.error = "已由用户或主控手动终止"
+        if wf.planner_task_id:
+            try:
+                self.runner.stop_task(wf.planner_task_id)
+            except Exception:
+                pass
+        for s in wf.steps:
+            if s.get("status") == "running" and s.get("task_id"):
+                try:
+                    self.runner.stop_task(str(s["task_id"]))
+                except Exception:
+                    pass
+                s["status"] = "cancelled"
+        if wf.worker_pid:
+            try:
+                kill_process_tree(wf.worker_pid)
+            except Exception:
+                pass
+            wf.worker_pid = None
+        wf.final_summary_zh = format_workflow_summary_zh(wf)
+        self.wf_store.save(wf)
+        return wf
+
+    def wait_for_workflow(self, workflow_id: str, *, wait_sec: float = 15.0) -> WorkflowState:
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            wf = self.wf_store.load(workflow_id)
+            if wf.status in ("completed", "failed", "cancelled", "awaiting_approval"):
+                return wf
+            time.sleep(0.5)
+        return self.wf_store.load(workflow_id)
+
+    def _spawn_worker(self, workflow_id: str, *, mode: str = "full") -> None:
+        package_parent = str(Path(__file__).resolve().parent.parent.parent)
+        env = {
+            **os.environ,
+            "PYTHONPATH": package_parent
+            + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""),
+        }
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "agentctl",
+                "--runs-dir",
+                str(self.run_store.root),
+                "_workflow_worker",
+                workflow_id,
+                "--mode",
+                mode,
+            ],
+            cwd=package_parent,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            creationflags=creationflags,
+            close_fds=True,
+        )
+
+    def run_workflow_worker(self, workflow_id: str, *, mode: str = "full") -> WorkflowState:
+        start_perf = time.perf_counter()
+        wf = self.wf_store.load(workflow_id)
+        wf.worker_pid = os.getpid()
+        self.wf_store.save(wf)
+
+        try:
+            if mode == "full" and not wf.steps:
+                wf = self._run_planning_phase(wf)
+                if wf.status in ("failed", "cancelled"):
+                    return self._finalize(wf, start_perf)
+                if not wf.auto_execute:
+                    wf.status = "awaiting_approval"
+                    wf.worker_pid = None
+                    wf.final_summary_zh = format_workflow_summary_zh(wf)
+                    self._log(wf, "Codex 已完成任务大纲规划，正在等待你在面板中确认并启动执行。")
+                    self.wf_store.write_report(wf.workflow_id, wf.final_summary_zh)
+                    return wf
+
+            wf = self._run_execution_phase(wf)
+            return self._finalize(wf, start_perf)
+        except Exception as exc:
+            wf = self.wf_store.load(workflow_id)
+            wf.status = "failed"
+            wf.error = str(exc)
+            self._log(wf, f"工作流引擎异常：{exc}")
+            return self._finalize(wf, start_perf)
+
+    def _run_planning_phase(self, wf: WorkflowState) -> WorkflowState:
+        wf.status = "planning"
+        self._log(wf, f"开始阶段 1：调用 {wf.planner_agent} 分析目标并制定任务大纲与 Agent 分工...")
+
+        wdir = self.wf_store.resolve_workflow_dir(wf.workflow_id)
+        schema_path = wdir / "plan_schema.json"
+        schema_path.write_text(
+            json.dumps(PLAN_OUTPUT_SCHEMA, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        health_cache: dict[str, bool] = {}
+        planner_agent = wf.planner_agent
+        if planner_agent != "mock" and not _check_agent_ready(planner_agent, health_cache):
+            for fb in ("codex", "cursor", "claude", "kimi", "gemini"):
+                if _check_agent_ready(fb, health_cache):
+                    self._log(wf, f"规划 Agent {planner_agent} 不可用，自动改用 {fb} 进行规划。")
+                    planner_agent = fb
+                    wf.planner_agent = fb
+                    break
+
+        planner_prompt = _build_planner_prompt(
+            wf.goal, wf.cwd, wf.routing, wf.default_sandbox
+        )
+        req = RunRequest(
+            agent=planner_agent,
+            prompt=planner_prompt,
+            cwd=wf.cwd,
+            sandbox="read-only",
+            timeout_sec=300,
+            output_schema=str(schema_path) if planner_agent == "codex" else None,
+            title=f"[规划大纲] {wf.title or wf.goal[:36]}",
+            dispatcher=f"Agent Host Autopilot ({wf.workflow_id})",
+        )
+
+        plan_meta = self.runner.run_task(req)
+        wf = self.wf_store.load(wf.workflow_id)
+        wf.planner_task_id = plan_meta.task_id
+        if wf.status == "cancelled":
+            return wf
+
+        if (plan_meta.status != "completed" or not plan_meta.final_response) and _is_quota_error(plan_meta.error):
+            backup_planner = _pick_failover_agent(planner_agent, "coding", {planner_agent}, health_cache)
+            if backup_planner:
+                self._log(
+                    wf,
+                    f"⚠️ 规划 Agent {planner_agent} 触发额度上限，Host 自动切换至 {backup_planner} 生成任务大纲...",
+                )
+                wf.planner_agent = backup_planner
+                req_fb = RunRequest(
+                    agent=backup_planner,
+                    prompt=planner_prompt,
+                    cwd=wf.cwd,
+                    sandbox="read-only",
+                    timeout_sec=300,
+                    output_schema=str(schema_path) if backup_planner == "codex" else None,
+                    title=f"[规划大纲·自动降级] {wf.title or wf.goal[:32]}",
+                    dispatcher=f"Agent Host Autopilot ({wf.workflow_id})",
+                )
+                plan_meta = self.runner.run_task(req_fb)
+                wf = self.wf_store.load(wf.workflow_id)
+                wf.planner_task_id = plan_meta.task_id
+                if wf.status == "cancelled":
+                    return wf
+
+        if plan_meta.status != "completed" or not plan_meta.final_response:
+            wf.status = "failed"
+            wf.error = f"规划阶段失败（{planner_agent}）：{plan_meta.error or '未返回大纲内容'}"
+            self._log(wf, wf.error)
+            return wf
+
+        plan_data = _extract_json_object(plan_meta.final_response)
+        raw_steps = plan_data.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            raise ValueError("规划师返回的大纲中没有包含有效步骤列表。")
+
+        wf.plan_summary_zh = str(plan_data.get("summary_zh") or "").strip() or "已生成多 Agent 协同大纲。"
+        normalized_steps: list[dict[str, Any]] = []
+        valid_ids: set[str] = set()
+        for idx, item in enumerate(raw_steps, 1):
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("id") or f"step_{idx}").strip()
+            valid_ids.add(sid)
+
+        for idx, item in enumerate(raw_steps, 1):
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("id") or f"step_{idx}").strip()
+            category = str(item.get("category") or "coding").strip().lower()
+            difficulty = str(item.get("difficulty") or "normal").strip().lower()
+            if difficulty not in ("hard", "normal", "easy"):
+                difficulty = "normal"
+            suggested = str(item.get("agent") or "kimi").strip().lower()
+            assigned_agent, routing_note = _resolve_step_agent(
+                category, difficulty, suggested, wf.routing, health_cache
+            )
+            deps = [
+                str(d).strip()
+                for d in (item.get("depends_on") or [])
+                if str(d).strip() in valid_ids and str(d).strip() != sid
+            ]
+            sandbox = str(item.get("sandbox") or wf.default_sandbox)
+            if sandbox not in ("read-only", "workspace-write", "danger-full-access"):
+                sandbox = wf.default_sandbox
+            if wf.default_sandbox == "read-only":
+                sandbox = "read-only"
+
+            step = WorkflowStep(
+                id=sid,
+                title=str(item.get("title") or f"步骤 {idx}").strip(),
+                category=category,
+                difficulty=difficulty,
+                agent=assigned_agent,
+                sandbox=sandbox,
+                prompt=str(item.get("prompt") or "").strip(),
+                acceptance=str(item.get("acceptance") or "").strip(),
+                depends_on=deps,
+                routing_note=routing_note,
+            )
+            normalized_steps.append(step.to_dict())
+
+        wf.steps = normalized_steps
+        self._log(
+            wf,
+            f"大纲规划完成，共拆分 {len(wf.steps)} 个子任务：{', '.join(s['title'] + '(' + s['agent'] + ')' for s in wf.steps)}",
+        )
+        return wf
+
+    def _build_step_prompt(self, wf: WorkflowState, step: WorkflowStep) -> str:
+        sections = [
+            f"你正在参与 Agent Host 自动协同工作流 `{wf.workflow_id}`。",
+            f"【整体任务目标】\n{wf.goal}",
+            f"【当前分配给你的子任务：{step.title}（{CATEGORY_ZH.get(step.category, step.category)}）】\n{step.prompt}",
+        ]
+        if step.acceptance:
+            sections.append(f"【完成验收标准】\n{step.acceptance}")
+
+        if step.depends_on:
+            dep_blocks: list[str] = []
+            step_map = {s["id"]: s for s in wf.steps}
+            for dep_id in step.depends_on:
+                dep = step_map.get(dep_id)
+                if not dep:
+                    continue
+                content = (dep.get("final_response") or dep.get("summary_zh") or "").strip()
+                if len(content) > 3000:
+                    content = content[:3000] + "\n…（上游输出过长已截断）"
+                if content:
+                    dep_blocks.append(
+                        f"--- 上游步骤 `{dep_id}`（{dep.get('title')}，由 {dep.get('agent')} 完成）---\n{content}"
+                    )
+            if dep_blocks:
+                sections.append("【上游步骤产出（供你直接复用）】\n" + "\n\n".join(dep_blocks))
+
+        if step.category in ("web_search", "research"):
+            sections.append(
+                "【联网检索与文本输出提示】\n"
+                "请优先使用内置网页搜索/网页抓取工具获取最新准确信息，给出清晰来源要点，并用简体中文输出结构化结论。"
+            )
+        return "\n\n".join(sections)
+
+    def _execute_single_step(self, workflow_id: str, step_id: str) -> None:
+        wf = self.wf_store.load(workflow_id)
+        if wf.status == "cancelled":
+            return
+
+        step_dict = next((s for s in wf.steps if s["id"] == step_id), None)
+        if step_dict is None:
+            return
+        step = WorkflowStep.from_dict(step_dict)
+
+        max_attempts = wf.max_retries + 1
+        tried_agents: set[str] = set()
+        health_cache: dict[str, bool] = {}
+        for attempt in range(1, max_attempts + 1):
+            wf = self.wf_store.load(workflow_id)
+            if wf.status == "cancelled":
+                step.status = "cancelled"
+                self._update_step(workflow_id, step)
+                return
+
+            tried_agents.add(step.agent)
+            step.status = "running"
+            step.attempts = attempt
+            step.started_at = utc_now_iso()
+            step.error = None
+            self._update_step(workflow_id, step)
+            self._log(
+                self.wf_store.load(workflow_id),
+                f"开始执行 [{step.id}] {step.title} → 派发给 {step.agent}（第 {attempt}/{max_attempts} 次尝试）",
+            )
+
+            full_prompt = self._build_step_prompt(wf, step)
+            req = RunRequest(
+                agent=step.agent,
+                prompt=full_prompt,
+                cwd=wf.cwd,
+                sandbox=step.sandbox,  # type: ignore[arg-type]
+                timeout_sec=600,
+                title=f"[{wf.workflow_id[:12]}:{step.id}] {step.title}",
+                dispatcher=f"Agent Host Autopilot ({wf.workflow_id})",
+            )
+            meta = self.runner.run_task(req)
+            step.task_id = meta.task_id
+            step.duration_ms = meta.duration_ms
+            step.finished_at = utc_now_iso()
+            step.final_response = meta.final_response
+            step.summary_zh = reply_summary_zh(meta.final_response) if meta.final_response else meta.result_summary_zh
+
+            if meta.status == "completed":
+                step.status = "completed"
+                step.error = None
+                self._update_step(workflow_id, step)
+                self._log(
+                    self.wf_store.load(workflow_id),
+                    f"✅ 步骤 [{step.id}] {step.title}（{step.agent}）已完成，耗时 {(meta.duration_ms or 0) / 1000:.1f}s",
+                )
+                return
+
+            step.error = meta.error or f"子任务结束状态为 {meta.status}"
+            if meta.status == "cancelled":
+                step.status = "cancelled"
+                self._update_step(workflow_id, step)
+                return
+
+            if attempt < max_attempts:
+                if _is_quota_error(step.error):
+                    backup = _pick_failover_agent(step.agent, step.category, tried_agents, health_cache)
+                    if backup:
+                        old_agent = step.agent
+                        step.agent = backup
+                        step.routing_note = f"{old_agent} 触发额度上限，Host 已自动切换至备用 Agent：{backup}"
+                        self._update_step(workflow_id, step)
+                        self._log(
+                            self.wf_store.load(workflow_id),
+                            f"⚠️ 步骤 [{step.id}] {old_agent} 触发额度上限，Host 自动故障转移至 {backup} 继续执行...",
+                        )
+                        continue
+                self._log(
+                    self.wf_store.load(workflow_id),
+                    f"⚠️ 步骤 [{step.id}] 第 {attempt} 次执行失败（{step.error[:120]}），Host 正在自动重试...",
+                )
+            else:
+                step.status = "failed"
+                self._update_step(workflow_id, step)
+                self._log(
+                    self.wf_store.load(workflow_id),
+                    f"❌ 步骤 [{step.id}] {step.title} 最终失败：{step.error[:180]}",
+                )
+
+    def _update_step(self, workflow_id: str, step: WorkflowStep) -> None:
+        wf = self.wf_store.load(workflow_id)
+        for idx, existing in enumerate(wf.steps):
+            if existing.get("id") == step.id:
+                wf.steps[idx] = step.to_dict()
+                break
+        self.wf_store.save(wf)
+
+    def _run_execution_phase(self, wf: WorkflowState) -> WorkflowState:
+        wf.status = "running"
+        self._log(
+            wf,
+            f"开始阶段 2：Host 全自动调度执行（最大并行数={wf.max_parallel}，失败自动重试={wf.max_retries}次）...",
+        )
+
+        while True:
+            wf = self.wf_store.load(wf.workflow_id)
+            if wf.status == "cancelled":
+                return wf
+
+            step_map = {s["id"]: s for s in wf.steps}
+            pending = [s for s in wf.steps if s.get("status") == "pending"]
+            if not pending:
+                break
+
+            # Mark steps whose upstream dependency failed/cancelled as skipped
+            progressed_skip = False
+            for s in pending:
+                deps = s.get("depends_on") or []
+                if any(step_map.get(d, {}).get("status") in ("failed", "cancelled", "skipped") for d in deps):
+                    s["status"] = "skipped"
+                    s["error"] = "由于上游依赖步骤失败，已自动跳过"
+                    progressed_skip = True
+            if progressed_skip:
+                self.wf_store.save(wf)
+                continue
+
+            ready = [
+                s["id"]
+                for s in pending
+                if all(step_map.get(d, {}).get("status") == "completed" for d in (s.get("depends_on") or []))
+            ]
+            if not ready:
+                wf.status = "failed"
+                wf.error = "检测到循环依赖或无法满足的步骤依赖关系，已停止执行。"
+                self._log(wf, wf.error)
+                return wf
+
+            wave = ready[: wf.max_parallel]
+            if len(wave) == 1:
+                self._execute_single_step(wf.workflow_id, wave[0])
+            else:
+                self._log(wf, f"并行执行波次：{', '.join(wave)}")
+                with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                    futs = [pool.submit(self._execute_single_step, wf.workflow_id, sid) for sid in wave]
+                    for fut in as_completed(futs):
+                        fut.result()
+
+        wf = self.wf_store.load(wf.workflow_id)
+        if wf.status != "cancelled":
+            any_failed = any(s.get("status") in ("failed", "skipped") for s in wf.steps)
+            wf.status = "failed" if any_failed else "completed"
+            self.wf_store.save(wf)
+        return wf
+
+    def _finalize(self, wf: WorkflowState, start_perf: float) -> WorkflowState:
+        final_status = wf.status
+        wf = self.wf_store.load(wf.workflow_id)
+        if final_status in ("completed", "failed", "cancelled"):
+            wf.status = final_status
+        wf.worker_pid = None
+        wf.duration_ms = int((time.perf_counter() - start_perf) * 1000)
+        wf.final_summary_zh = format_workflow_summary_zh(wf)
+        self.wf_store.save(wf)
+        self.wf_store.write_report(wf.workflow_id, wf.final_summary_zh)
+        return wf

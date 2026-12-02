@@ -8,12 +8,14 @@ from agentctl.adapters.codex import CodexAdapter
 from agentctl.adapters.cursor import CursorAdapter
 from agentctl.adapters.custom import load_custom_adapters
 from agentctl.adapters.gemini import GeminiAdapter
+from agentctl.adapters.kimi import KimiAdapter
 from agentctl.adapters.mock import MockAdapter
 
 _BUILTIN_REGISTRY: dict[str, type[BaseAgentAdapter]] = {
     "codex": CodexAdapter,
     "cursor": CursorAdapter,
     "claude": ClaudeAdapter,
+    "kimi": KimiAdapter,
     "gemini": GeminiAdapter,
     "mock": MockAdapter,
 }

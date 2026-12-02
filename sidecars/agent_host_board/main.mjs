@@ -4,7 +4,7 @@
  * Uses Antigravity's built-in `sidecar_sdk` to serve the live Aux Pane UI and
  * read/control `.agent-runs/` across all registered workspaces.
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -162,25 +162,145 @@ function runAgentctl(args) {
   });
 }
 
+function listAllWorkflows(limit = 20) {
+  const roots = getKnownRunsRoots();
+  const seenIds = new Set();
+  const workflows = [];
+  for (const r of roots) {
+    const wfRoot = join(r, '_workflows');
+    if (!existsSync(wfRoot)) continue;
+    let entries = [];
+    try {
+      entries = readdirSync(wfRoot, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const wfPath = join(wfRoot, ent.name, 'workflow.json');
+      if (!existsSync(wfPath)) continue;
+      try {
+        const wf = JSON.parse(readFileSync(wfPath, 'utf-8'));
+        if (wf && wf.workflow_id && !seenIds.has(wf.workflow_id)) {
+          seenIds.add(wf.workflow_id);
+          workflows.push(wf);
+        }
+      } catch {}
+    }
+  }
+  workflows.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  return workflows.slice(0, limit);
+}
+
+function readRoleRouting() {
+  const defaults = {
+    planner: 'codex',
+    coding_hard: 'codex',
+    coding: 'auto',
+    testing: 'auto',
+    review: 'auto',
+    web_search: 'gemini',
+    research: 'gemini',
+    text: 'gemini',
+  };
+  const cfgPath = join(PLUGIN_ROOT, 'routing.json');
+  if (existsSync(cfgPath)) {
+    try {
+      const data = JSON.parse(readFileSync(cfgPath, 'utf-8'));
+      if (data && typeof data === 'object') return { ...defaults, ...data };
+    } catch {}
+  }
+  return defaults;
+}
+
+function findGeminiDesktopExe() {
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const candidates = [
+    join(localAppData, 'Google', 'Gemini', 'Gemini.exe'),
+    join(homedir(), 'AppData', 'Local', 'Google', 'Gemini', 'Gemini.exe'),
+  ];
+  return candidates.find((p) => p && existsSync(p)) || null;
+}
+
 const app = new SidecarApp();
 
 app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
 
 app.api('/api/state', async (data) => {
   const tasks = listAllTasks(40);
+  const workflows = listAllWorkflows(20);
   const selectedId = data.taskId || (tasks[0]?.task_id ?? null);
+  const selectedWorkflowId = data.workflowId || (workflows[0]?.workflow_id ?? null);
   const detail = selectedId ? readTaskDetail(selectedId) : null;
   const health = await getHealthStatus(data.refreshHealth === '1');
   return {
     selectedTaskId: selectedId,
     selectedTask: detail?.meta || null,
+    selectedWorkflowId,
+    selectedWorkflow: workflows.find((w) => w.workflow_id === selectedWorkflowId) || workflows[0] || null,
     events: detail?.events || [],
     diff: detail?.diff || '',
     stderr: detail?.stderr || '',
     tasks,
+    workflows,
+    routing: readRoleRouting(),
+    geminiDesktopAvailable: Boolean(findGeminiDesktopExe()),
     health,
   };
 }, 'GET');
+
+app.api('/api/autopilot', async (data) => {
+  const goal = String(data.goal || '').trim();
+  const cwd = String(data.cwd || 'G:\\antigravity workspace');
+  const title = String(data.title || '').trim();
+  const sandbox = String(data.sandbox || 'workspace-write');
+  const planOnly = data.autoExecute === false;
+  const maxParallel = Number(data.maxParallel || 2);
+  if (!goal) throw new Error('请输入任务目标 (goal)');
+  const args = [
+    '--runs-dir',
+    join(cwd, '.agent-runs'),
+    'autopilot',
+    '--goal',
+    goal,
+    '--cwd',
+    cwd,
+    '--sandbox',
+    sandbox,
+    '--max-parallel',
+    String(maxParallel),
+    '--wait',
+    '1.5',
+    '--json',
+  ];
+  if (title) args.push('--title', title);
+  if (planOnly) args.push('--plan-only');
+  if (data.codingAgent) args.push('--coding-agent', String(data.codingAgent));
+  if (data.researchAgent) args.push('--research-agent', String(data.researchAgent));
+  return await runAgentctl(args);
+}, 'POST');
+
+app.api('/api/workflow-action', async (data) => {
+  const action = String(data.action || '').trim();
+  const workflowId = String(data.workflowId || '').trim();
+  if (!['approve', 'retry', 'stop', 'delete'].includes(action) || !workflowId) {
+    throw new Error('无效的工作流操作或 workflowId');
+  }
+  const args = ['workflow', action, workflowId, '--wait', '1.0', '--json'];
+  if (existsSync(DEFAULT_WS_RUNS)) args.unshift('--runs-dir', DEFAULT_WS_RUNS);
+  const result = await runAgentctl(args);
+  return { result, workflows: listAllWorkflows(20) };
+}, 'POST');
+
+app.api('/api/open-gemini-desktop', async () => {
+  const exe = findGeminiDesktopExe();
+  if (!exe) {
+    return { ok: false, message: '未检测到本机 Gemini 桌面版（Gemini.exe），请改用内置 Gemini CLI。' };
+  }
+  const child = spawn(exe, [], { detached: true, stdio: 'ignore' });
+  child.unref();
+  return { ok: true, message: '已启动本机 Gemini 桌面版应用！', executable: exe };
+}, 'POST');
 
 app.api('/api/dispatch', async (data) => {
   const agent = String(data.agent || 'codex');

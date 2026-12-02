@@ -24,6 +24,13 @@ from agentctl.adapters import get_adapter, list_adapters  # noqa: E402
 from agentctl.adapters.custom import save_custom_adapter  # noqa: E402
 from agentctl.core.runner import AgentRunner, command_summary_zh, result_summary_zh  # noqa: E402
 from agentctl.core.store import RunStore, register_runs_root  # noqa: E402
+from agentctl.core.workflow import (  # noqa: E402
+    WorkflowEngine,
+    WorkflowStore,
+    format_workflow_summary_zh,
+    load_role_routing,
+    save_role_routing,
+)
 from agentctl.models import RunRequest  # noqa: E402
 
 APP_URI = "ui://agent-host/app.html"
@@ -98,14 +105,32 @@ def _build_snapshot(
                     }
                 )
 
+    wf_store = WorkflowStore(store)
+    workflows = [w.to_dict() for w in wf_store.list_workflows(limit=15)]
+
     return {
         "selectedTaskId": active_id,
         "selectedTask": selected_meta,
         "events": events,
         "diff": diff_text,
         "tasks": tasks,
+        "workflows": workflows,
+        "routing": load_role_routing(),
+        "geminiDesktopAvailable": _find_gemini_desktop_exe() is not None,
         "health": health,
     }
+
+
+def _find_gemini_desktop_exe() -> Path | None:
+    local_app = os.environ.get("LOCALAPPDATA")
+    candidates = [
+        Path(local_app) / "Google" / "Gemini" / "Gemini.exe" if local_app else None,
+        Path.home() / "AppData" / "Local" / "Google" / "Gemini" / "Gemini.exe",
+    ]
+    for p in candidates:
+        if p and p.is_file():
+            return p
+    return None
 
 
 def _format_task_summary(meta: dict[str, Any], events: list[dict[str, Any]], diff: str) -> str:
@@ -159,7 +184,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "include_health": {
                     "type": "boolean",
-                    "description": "Whether to run CLI health checks for Codex, Cursor, Claude, and Gemini.",
+                    "description": "Whether to run CLI health checks for Codex, Cursor, Claude, Kimi Code, and Gemini.",
                 },
             },
         },
@@ -168,13 +193,13 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "dispatch_agent_task",
         "title": "Dispatch Task to External Agent",
-        "description": "Command an external CLI coding agent (codex, cursor, claude, gemini, mock, or custom) to execute a task and render its live visual execution card.",
+        "description": "Command an external CLI coding agent (codex, cursor, claude, kimi, gemini, mock, or custom) to execute a task and render its live visual execution card.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "agent": {
                     "type": "string",
-                    "description": "Target agent name: 'codex', 'cursor', 'claude', 'gemini', 'mock', or a registered custom agent.",
+                    "description": "Target agent name: 'codex', 'cursor', 'claude', 'kimi', 'gemini', 'mock', or a registered custom agent.",
                 },
                 "prompt": {
                     "type": "string",
@@ -221,7 +246,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "resume_agent_task",
         "title": "Resume Multi-Turn Agent Session",
-        "description": "Send follow-up instructions or review feedback to an existing agent task session (`codex exec resume`, `cursor --resume`, `claude --resume`).",
+        "description": "Send follow-up instructions or review feedback to an existing agent task session (`codex exec resume`, `cursor --resume`, `claude --resume`, `kimi -S`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -292,7 +317,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "check_agents_health",
         "title": "Check Installed CLI Agents Health",
-        "description": "Verify installation, version, executable path, and authentication status for Codex, Cursor, Claude Code, Gemini CLI, and custom registered agents.",
+        "description": "Verify installation, version, executable path, and authentication status for Codex, Cursor, Claude Code, Kimi Code, Gemini CLI, and custom registered agents.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -339,6 +364,113 @@ TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["name", "executable"],
+        },
+        "_meta": {"ui": {"visibility": ["model", "app"]}},
+    },
+    {
+        "name": "start_auto_workflow",
+        "title": "Start Autonomous Multi-Agent Workflow (Codex Plan -> Hard=Codex, Normal=Flexible, Web/Text=Gemini)",
+        "description": "Token-saving Host autopilot: ONE call lets Codex plan a structured task outline with difficulty tiers, then Host autonomously routes only the hardest core coding to Codex, regular coding flexibly to Kimi/Cursor/Claude, and web-search/text/research to Gemini.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": "High-level user goal and constraints.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Target working directory path.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Short Chinese title for the workflow.",
+                },
+                "auto_execute": {
+                    "type": "boolean",
+                    "description": "If true (default, saves maximum tokens), Host executes all planned steps automatically after outline generation. If false, pauses at awaiting_approval for user review.",
+                },
+                "sandbox": {
+                    "type": "string",
+                    "enum": ["read-only", "workspace-write", "danger-full-access"],
+                    "description": "Default sandbox mode for coding steps (default: workspace-write).",
+                },
+                "max_parallel": {
+                    "type": "integer",
+                    "description": "Max independent steps to run in parallel (default: 2).",
+                },
+                "wait_sec": {
+                    "type": "number",
+                    "description": "Seconds to wait before returning initial status (default: 8). Host continues autonomously in background.",
+                },
+                "coding_hard_agent": {
+                    "type": "string",
+                    "description": "Agent reserved for hardest core coding steps (default: codex).",
+                },
+                "coding_agent": {
+                    "type": "string",
+                    "description": "Agent for normal/easy coding steps ('auto' for flexible kimi/cursor/claude, or explicit agent name).",
+                },
+                "research_agent": {
+                    "type": "string",
+                    "description": "Override for web_search/research/text agent (default: gemini).",
+                },
+            },
+            "required": ["goal"],
+        },
+        "_meta": INLINE_UI_META,
+    },
+    {
+        "name": "open_gemini_desktop",
+        "title": "Launch Local Gemini Desktop App",
+        "description": "Launch the installed local Google Gemini Desktop application (app UI helper).",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "inspect_auto_workflow",
+        "title": "Inspect Autonomous Workflow Status & Chinese Report",
+        "description": "Fetch live progress, Codex task outline, step assignments, and final Simplified Chinese report of an autonomous workflow.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workflow_id": {
+                    "type": "string",
+                    "description": "Workflow ID to inspect (if omitted, returns the latest workflow and workflow list).",
+                },
+                "wait_sec": {
+                    "type": "number",
+                    "description": "Optional seconds to wait for workflow state change (default: 0).",
+                },
+            },
+        },
+        "_meta": {"ui": {"visibility": ["model", "app"]}},
+    },
+    {
+        "name": "control_auto_workflow",
+        "title": "Control Autonomous Workflow or Role Routing",
+        "description": "Approve a planned outline ('approve'), retry failed steps ('retry'), stop ('stop'), delete ('delete'), or update default role routing ('set_routing').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["approve", "retry", "stop", "delete", "set_routing"],
+                },
+                "workflow_id": {
+                    "type": "string",
+                    "description": "Target workflow ID (required for approve/retry/stop/delete).",
+                },
+                "routing": {
+                    "type": "object",
+                    "description": "Optional role mapping for set_routing, e.g. {\"planner\":\"codex\",\"coding\":\"codex\",\"web_search\":\"gemini\",\"text\":\"gemini\"}.",
+                },
+                "wait_sec": {
+                    "type": "number",
+                    "description": "Optional wait seconds after approve/retry (default: 2).",
+                },
+            },
+            "required": ["action"],
         },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
     },
@@ -501,6 +633,115 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
                 }
             ],
             "structuredContent": {"adapter": spec, "health": report},
+        }
+
+    if name == "start_auto_workflow":
+        cwd = str(args.get("cwd") or r"G:\antigravity workspace")
+        cwd_path = Path(cwd).expanduser().resolve()
+        ws_runs = cwd_path / ".agent-runs"
+        ws_runs.mkdir(parents=True, exist_ok=True)
+        ws_store = RunStore(ws_runs)
+        engine = WorkflowEngine(ws_store)
+
+        routing_overrides: dict[str, str] = {}
+        if args.get("coding_hard_agent"):
+            routing_overrides["coding_hard"] = str(args["coding_hard_agent"])
+        if args.get("coding_agent"):
+            ca = str(args["coding_agent"])
+            routing_overrides["coding"] = ca
+            routing_overrides["testing"] = ca
+            routing_overrides["review"] = ca
+        if args.get("research_agent"):
+            ra = str(args["research_agent"])
+            routing_overrides["web_search"] = ra
+            routing_overrides["research"] = ra
+            routing_overrides["text"] = ra
+
+        wf = engine.start_workflow_async(
+            goal=str(args["goal"]),
+            cwd=str(cwd_path),
+            title=args.get("title"),
+            auto_execute=bool(args.get("auto_execute", True)),
+            default_sandbox=str(args.get("sandbox") or "workspace-write"),
+            max_parallel=int(args.get("max_parallel") or 2),
+            routing_overrides=routing_overrides or None,
+            wait_sec=float(args.get("wait_sec", 8.0)),
+        )
+        snap = _build_snapshot(ws_store)
+        snap["selectedWorkflow"] = wf.to_dict()
+        return {
+            "content": [{"type": "text", "text": format_workflow_summary_zh(wf)}],
+            "structuredContent": snap,
+        }
+
+    if name == "inspect_auto_workflow":
+        engine = WorkflowEngine(store)
+        wf_id = args.get("workflow_id")
+        wait_sec = float(args.get("wait_sec") or 0.0)
+        if wf_id and wait_sec > 0:
+            wf = engine.wait_for_workflow(str(wf_id), wait_sec=wait_sec)
+        elif wf_id:
+            wf = engine.wf_store.load(str(wf_id))
+        else:
+            wfs = engine.wf_store.list_workflows(limit=15)
+            wf = wfs[0] if wfs else None
+        snap = _build_snapshot(store)
+        snap["selectedWorkflow"] = wf.to_dict() if wf else None
+        text = format_workflow_summary_zh(wf) if wf else "当前暂无自动规划工作流记录。"
+        return {
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": snap,
+        }
+
+    if name == "control_auto_workflow":
+        action = str(args["action"])
+        engine = WorkflowEngine(store)
+        if action == "set_routing":
+            updated = save_role_routing(dict(args.get("routing") or {}))
+            snap = _build_snapshot(store)
+            return {
+                "content": [{"type": "text", "text": f"已更新默认角色分配策略：{json.dumps(updated, ensure_ascii=False)}"}],
+                "structuredContent": snap,
+            }
+        wf_id = str(args.get("workflow_id") or "").strip()
+        if not wf_id:
+            raise ValueError("workflow_id is required")
+        wait_sec = float(args.get("wait_sec", 2.0))
+        if action == "approve":
+            wf = engine.approve_and_execute_async(wf_id, wait_sec=wait_sec)
+            msg = format_workflow_summary_zh(wf)
+        elif action == "retry":
+            wf = engine.retry_failed_async(wf_id, wait_sec=wait_sec)
+            msg = format_workflow_summary_zh(wf)
+        elif action == "stop":
+            wf = engine.stop_workflow(wf_id)
+            msg = format_workflow_summary_zh(wf)
+        elif action == "delete":
+            ok = engine.wf_store.delete_workflow(wf_id)
+            wf = None
+            msg = f"已删除工作流 `{wf_id}`。" if ok else f"未找到工作流 `{wf_id}`。"
+        else:
+            raise ValueError(f"Unknown action: {action}")
+        snap = _build_snapshot(store)
+        snap["selectedWorkflow"] = wf.to_dict() if wf else None
+        return {
+            "content": [{"type": "text", "text": msg}],
+            "structuredContent": snap,
+        }
+
+    if name == "open_gemini_desktop":
+        import subprocess as _sp
+
+        exe = _find_gemini_desktop_exe()
+        if not exe:
+            return {
+                "content": [{"type": "text", "text": "未检测到本机 Gemini 桌面版应用。"}],
+                "structuredContent": {"ok": False, "message": "未检测到本机 Gemini 桌面版（Gemini.exe）"},
+            }
+        _sp.Popen([str(exe)], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+        return {
+            "content": [{"type": "text", "text": f"已启动本机 Gemini 桌面版：{exe}"}],
+            "structuredContent": {"ok": True, "message": "已启动本机 Gemini 桌面版应用！"},
         }
 
     raise ValueError(f"Unknown tool: {name}")

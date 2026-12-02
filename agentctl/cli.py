@@ -12,6 +12,7 @@ from agentctl.adapters import get_adapter, list_adapters
 from agentctl.adapters.custom import save_custom_adapter
 from agentctl.core.runner import AgentRunner
 from agentctl.core.store import RunStore
+from agentctl.core.workflow import WorkflowEngine, format_workflow_summary_zh
 from agentctl.models import NormalizedEvent, RunRequest
 
 
@@ -249,10 +250,81 @@ def _cmd_register_adapter(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_autopilot(args: argparse.Namespace, store: RunStore) -> int:
+    goal = _resolve_prompt(args.goal, args.goal_file)
+    engine = WorkflowEngine(store)
+    routing_overrides = {}
+    if args.coding_agent:
+        routing_overrides["coding"] = args.coding_agent
+        routing_overrides["testing"] = args.coding_agent
+        routing_overrides["review"] = args.coding_agent
+    if args.research_agent:
+        routing_overrides["web_search"] = args.research_agent
+        routing_overrides["research"] = args.research_agent
+        routing_overrides["text"] = args.research_agent
+    if args.planner_agent:
+        routing_overrides["planner"] = args.planner_agent
+
+    wf = engine.start_workflow_async(
+        goal=goal,
+        cwd=args.cwd,
+        title=args.title,
+        auto_execute=not args.plan_only,
+        default_sandbox=args.sandbox,
+        max_parallel=args.max_parallel,
+        max_retries=args.max_retries,
+        routing_overrides=routing_overrides or None,
+        wait_sec=args.wait,
+    )
+    if args.json:
+        print(json.dumps(wf.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(format_workflow_summary_zh(wf))
+    return 0 if wf.status != "failed" else 1
+
+
+def _cmd_workflow(args: argparse.Namespace, store: RunStore) -> int:
+    engine = WorkflowEngine(store)
+    action = args.wf_action
+    if action == "list":
+        wfs = engine.wf_store.list_workflows(limit=args.limit)
+        if args.json:
+            print(json.dumps([w.to_dict() for w in wfs], ensure_ascii=False, indent=2))
+        else:
+            for w in wfs:
+                print(f"{w.workflow_id}  status={w.status:<18} steps={len(w.steps)}  title={w.title or ''}")
+        return 0
+
+    wf_id = args.workflow_id
+    if action == "status":
+        wf = engine.wf_store.load(wf_id)
+    elif action == "approve":
+        wf = engine.approve_and_execute_async(wf_id, wait_sec=args.wait)
+    elif action == "retry":
+        wf = engine.retry_failed_async(wf_id, wait_sec=args.wait)
+    elif action == "stop":
+        wf = engine.stop_workflow(wf_id)
+    elif action == "delete":
+        ok = engine.wf_store.delete_workflow(wf_id)
+        if args.json:
+            print(json.dumps({"deleted": wf_id if ok else None}, ensure_ascii=False))
+        else:
+            print(f"已删除工作流 {wf_id}" if ok else f"未找到工作流 {wf_id}")
+        return 0
+    else:
+        raise ValueError(f"Unknown workflow action: {action}")
+
+    if args.json:
+        print(json.dumps(wf.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(format_workflow_summary_zh(wf))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentctl",
-        description="Unified multi-agent CLI orchestrator (Codex, Cursor, Claude, Gemini, and custom agents).",
+        description="Unified multi-agent CLI orchestrator (Codex, Cursor, Claude, Kimi Code, Gemini, and custom agents).",
     )
     parser.add_argument(
         "--runs-dir",
@@ -268,7 +340,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--json", action="store_true", help="Output JSON")
 
     p_run = sub.add_parser("run", help="Dispatch a new task to an agent")
-    p_run.add_argument("--agent", required=True, help="Agent name (codex, cursor, claude, gemini, mock, or custom)")
+    p_run.add_argument("--agent", required=True, help="Agent name (codex, cursor, claude, kimi, gemini, mock, or custom)")
     p_run.add_argument("--cwd", default=".", help="Working directory for the agent")
     p_run.add_argument("--prompt", help="Task prompt (use '-' to read from stdin)")
     p_run.add_argument("--prompt-file", help="Read task prompt from a UTF-8 file")
@@ -334,8 +406,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg = sub.add_parser("register-adapter", help="Register a custom CLI agent adapter via JSON spec")
     p_reg.add_argument("--spec-json", required=True, help="JSON specification string")
 
+    p_auto = sub.add_parser("autopilot", help="Auto-plan with Codex and auto-execute across Codex & Gemini")
+    p_auto.add_argument("--goal", help="High-level task goal (use '-' for stdin)")
+    p_auto.add_argument("--goal-file", help="Read goal from UTF-8 file")
+    p_auto.add_argument("--cwd", default=".", help="Working directory")
+    p_auto.add_argument("--title", help="Short workflow title")
+    p_auto.add_argument(
+        "--sandbox",
+        choices=["read-only", "workspace-write", "danger-full-access"],
+        default="workspace-write",
+    )
+    p_auto.add_argument("--plan-only", action="store_true", help="Stop after Codex outline for approval")
+    p_auto.add_argument("--max-parallel", type=int, default=2)
+    p_auto.add_argument("--max-retries", type=int, default=1)
+    p_auto.add_argument("--planner-agent", help="Override planner agent (default: codex)")
+    p_auto.add_argument("--coding-agent", help="Override coding agent (default: codex)")
+    p_auto.add_argument("--research-agent", help="Override web_search/text agent (default: gemini)")
+    p_auto.add_argument("--wait", type=float, default=2.0, help="Wait up to N seconds before returning")
+    p_auto.add_argument("--json", action="store_true")
+
+    p_wf = sub.add_parser("workflow", help="Manage autonomous workflows")
+    p_wf.add_argument("wf_action", choices=["list", "status", "approve", "retry", "stop", "delete"])
+    p_wf.add_argument("workflow_id", nargs="?", help="Target workflow ID")
+    p_wf.add_argument("--limit", type=int, default=20)
+    p_wf.add_argument("--wait", type=float, default=1.0)
+    p_wf.add_argument("--json", action="store_true")
+
     p_wk = sub.add_parser("_worker", help=argparse.SUPPRESS)
     p_wk.add_argument("spec_file", type=Path)
+
+    p_wfwk = sub.add_parser("_workflow_worker", help=argparse.SUPPRESS)
+    p_wfwk.add_argument("workflow_id")
+    p_wfwk.add_argument("--mode", choices=["full", "execute"], default="full")
 
     return parser
 
@@ -370,8 +472,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_stop(args, runner)
         if args.command == "register-adapter":
             return _cmd_register_adapter(args)
+        if args.command == "autopilot":
+            return _cmd_autopilot(args, store)
+        if args.command == "workflow":
+            return _cmd_workflow(args, store)
         if args.command == "_worker":
             runner.run_worker_spec(args.spec_file)
+            return 0
+        if args.command == "_workflow_worker":
+            WorkflowEngine(store).run_workflow_worker(args.workflow_id, mode=args.mode)
             return 0
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
