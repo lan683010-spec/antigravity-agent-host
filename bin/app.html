@@ -341,7 +341,7 @@
     </div>
     <div class="health-pills" id="health-bar"></div>
     <div style="display:flex;gap:6px;flex-wrap:wrap">
-      <button class="btn autopilot" id="open-autopilot-btn" title="Codex出大纲 → 最难编程归Codex，常规编程灵活分给Kimi/Cursor/Claude，网页搜索与文本归Gemini">🤖 自动规划执行</button>
+      <button class="btn autopilot" id="open-autopilot-btn" title="默认自动规划：Codex出大纲 → 最难编程归Codex，常规编程灵活分给反重力Gemini/Kimi/Cursor，网页搜索与文本归Gemini">🤖 自动规划执行</button>
       <button class="btn gemini-desk" id="open-gemini-desk-btn" style="display:none" title="启动本机 Gemini 桌面版应用">✨ Gemini 桌面版</button>
       <button class="btn primary" id="open-dispatch-btn">+ 派发单任务</button>
     </div>
@@ -421,7 +421,7 @@
       <button class="btn" id="close-ap-modal-btn">✕</button>
     </div>
     <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:10px;line-height:1.5">
-      <strong>Codex</strong> 先规划大纲并标出难度；<strong>仅最难的核心编程</strong>交给 <strong>Codex</strong>，常规编程灵活分配给 <strong>Kimi / Cursor / Claude</strong>，网页搜索与文本整理交给 <strong>Gemini</strong>，全程本地自动执行省 Token。
+      <strong>Codex</strong> 先规划大纲并标出难度；<strong>仅最难的核心编程</strong>交给 <strong>Codex</strong>，常规编程灵活分配给 <strong>反重力 Gemini / Kimi / Cursor</strong>（及已注册自定义 Agent），网页搜索与文本整理交给 <strong>Gemini</strong>，全程本地自动执行省 Token。
     </div>
     <div class="form-row">
       <label>任务标题（可选）</label>
@@ -435,10 +435,10 @@
       <div class="form-row" style="flex:1">
         <label>常规编程分配</label>
         <select id="ap-coding">
-          <option value="auto" selected>灵活自动（Kimi/Cursor/Claude，最难归Codex）</option>
+          <option value="auto" selected>灵活自动（反重力Gemini/Kimi/Cursor，最难归Codex）</option>
+          <option value="gemini">固定 反重力 Gemini</option>
           <option value="kimi">固定 Kimi Code</option>
           <option value="cursor">固定 Cursor</option>
-          <option value="claude">固定 Claude Code</option>
           <option value="codex">全部用 Codex</option>
         </select>
       </div>
@@ -956,7 +956,7 @@
   function renderAutopilotTab(view) {
     const r = state.routing || {};
     const wf = state.selectedWorkflow;
-    const normalLabel = (r.coding || "auto") === "auto" ? "灵活(kimi/cursor/claude)" : r.coding;
+    const normalLabel = (r.coding || "auto") === "auto" ? "灵活(反重力Gemini/kimi/cursor)" : r.coding;
     const routingHtml = `
       <div class="routing-bar">
         <strong>🤖 当前灵活分工策略：</strong>
@@ -982,7 +982,7 @@
       view.innerHTML = routingHtml + `
         <div class="card">
           <div class="card-title">尚无自动规划流水线</div>
-          <p style="margin:6px 0;color:var(--text-secondary)">点击右上角 <strong>「🤖 自动规划执行」</strong>，输入任务目标后：<strong>Codex</strong> 先规划大纲，<strong>最难核心编程</strong>交给 Codex，常规编程灵活分配给 <strong>Kimi / Cursor / Claude</strong>，网页搜索与文本交给 <strong>Gemini</strong>，全程后台自动化省 Token。</p>
+          <p style="margin:6px 0;color:var(--text-secondary)">点击右上角 <strong>「🤖 自动规划执行」</strong>，输入任务目标后：<strong>Codex</strong> 先规划大纲，<strong>最难核心编程</strong>交给 Codex，常规编程灵活分配给 <strong>反重力 Gemini / Kimi / Cursor</strong>（及自定义 Agent），网页搜索与文本交给 <strong>Gemini</strong>，全程后台自动化省 Token。</p>
         </div>
       `;
       return;

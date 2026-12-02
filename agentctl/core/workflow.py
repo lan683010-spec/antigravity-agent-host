@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from agentctl.adapters import get_adapter
+from agentctl.adapters.custom import load_custom_adapters
 from agentctl.core.runner import AgentRunner, kill_process_tree, reply_summary_zh
 from agentctl.core.store import RunStore, get_known_runs_roots, global_plugin_dir
 from agentctl.models import RunRequest, utc_now_iso
@@ -52,7 +53,18 @@ DIFFICULTY_ZH: dict[str, str] = {
     "easy": "🌿 轻量",
 }
 
-FLEXIBLE_CODING_POOL: tuple[str, ...] = ("kimi", "cursor", "claude")
+FLEXIBLE_CODING_POOL: tuple[str, ...] = ("gemini", "kimi", "cursor")
+
+
+def _custom_coding_agents() -> list[str]:
+    try:
+        return [
+            name
+            for name in load_custom_adapters().keys()
+            if name not in ("mock", "claude", "codex") and name not in FLEXIBLE_CODING_POOL
+        ]
+    except Exception:
+        return []
 
 CATEGORY_ZH: dict[str, str] = {
     "web_search": "🌐 网页搜索",
@@ -115,7 +127,7 @@ PLAN_OUTPUT_SCHEMA: dict[str, Any] = {
                     },
                     "agent": {
                         "type": "string",
-                        "enum": ["codex", "gemini", "cursor", "claude", "kimi"],
+                        "enum": ["codex", "gemini", "cursor", "kimi"],
                     },
                     "sandbox": {
                         "type": "string",
@@ -387,10 +399,11 @@ def _pick_failover_agent(
     tried: set[str],
     health_cache: dict[str, bool],
 ) -> str | None:
+    customs = _custom_coding_agents()
     pool = (
-        ["gemini", "kimi", "codex", "cursor", "claude"]
+        ["gemini", "kimi", *customs, "codex", "cursor"]
         if category in ("web_search", "research", "text")
-        else ["codex", "kimi", "cursor", "claude", "gemini"]
+        else ["codex", "gemini", "kimi", "cursor", *customs]
     )
     for candidate in pool:
         if candidate != current_agent and candidate not in tried and _check_agent_ready(candidate, health_cache):
@@ -406,14 +419,17 @@ def _resolve_step_agent(
     health_cache: dict[str, bool],
 ) -> tuple[str, str | None]:
     """Flexible tiered role routing:
-    - web_search / research / text -> gemini (fallback kimi/codex)
+    - web_search / research / text -> gemini (fallback kimi/custom/codex)
     - coding/testing/review with difficulty=='hard' -> codex (hardest core work only!)
-    - coding/testing/review with difficulty=='normal'|'easy' -> flexible pool (kimi/cursor/claude)
+    - coding/testing/review with difficulty=='normal'|'easy' -> flexible pool
+      (Antigravity/Gemini CLI, kimi, cursor, plus registered custom agents; claude excluded)
       saving Codex quota unless explicitly pinned.
     """
     cat = category.strip().lower()
     diff = (difficulty or "normal").strip().lower()
     sug = (suggested_agent or "").strip().lower()
+    customs = _custom_coding_agents()
+    flex_pool = [*FLEXIBLE_CODING_POOL, *customs]
 
     if sug == "mock" or routing.get(cat) == "mock":
         return "mock", None
@@ -426,7 +442,7 @@ def _resolve_step_agent(
         if _check_agent_ready(preferred, health_cache):
             note = f"按搜索/文本分工规则分配给 {preferred}" if sug and sug != preferred else None
             return preferred, note
-        for fb in ("gemini", "kimi", "codex", "claude", "cursor"):
+        for fb in ("gemini", "kimi", *customs, "codex", "cursor"):
             if fb != preferred and _check_agent_ready(fb, health_cache):
                 return fb, f"首选 {preferred} 当前不可用，Host 已自动降级改派给 {fb}"
         return preferred, f"警告：{preferred} 健康检查未通过，仍尝试执行"
@@ -439,12 +455,12 @@ def _resolve_step_agent(
         if _check_agent_ready(hard_agent, health_cache):
             note = "🔥 高难核心任务：优先分配给 " + hard_agent
             return hard_agent, note
-        for fb in ("claude", "kimi", "cursor", "codex"):
+        for fb in ("gemini", "kimi", "cursor", *customs, "codex"):
             if fb != hard_agent and _check_agent_ready(fb, health_cache):
                 return fb, f"高难核心主力 {hard_agent} 当前不可用，自动改派给 {fb}"
         return hard_agent, f"警告：{hard_agent} 健康检查未通过，仍尝试执行"
 
-    # 3. Normal / Easy coding, testing, review -> Flexible non-Codex pool by default!
+    # 3. Normal / Easy coding, testing, review -> Flexible non-Codex pool (Antigravity Gemini / Kimi / Cursor / Custom)
     configured = routing.get(cat) or "auto"
     if configured != "auto":
         if _check_agent_ready(configured, health_cache):
@@ -452,9 +468,9 @@ def _resolve_step_agent(
             return configured, note
     else:
         # Respect planner's flexible choice if it's in the non-Codex coding pool
-        if sug in FLEXIBLE_CODING_POOL and _check_agent_ready(sug, health_cache):
+        if sug in flex_pool and _check_agent_ready(sug, health_cache):
             return sug, f"⚡ 常规/轻量任务：灵活分配给 {sug}（保留 Codex 处理最难内容）"
-        for candidate in FLEXIBLE_CODING_POOL:
+        for candidate in flex_pool:
             if _check_agent_ready(candidate, health_cache):
                 note = (
                     f"⚡ 常规/轻量编程已灵活改派给 {candidate}（保留 Codex 额度仅处理最难核心任务）"
@@ -463,7 +479,7 @@ def _resolve_step_agent(
                 )
                 return candidate, note
 
-    for fb in ("kimi", "cursor", "claude", "codex", "gemini"):
+    for fb in ("gemini", "kimi", "cursor", *customs, "codex"):
         if _check_agent_ready(fb, health_cache):
             return fb, f"自动选用可用编程 Agent：{fb}"
     return "codex", "警告：未检测到其他可用编程 Agent，回退至 codex"
@@ -474,8 +490,16 @@ def _build_planner_prompt(goal: str, cwd: str, routing: dict[str, str], default_
     coding_mode = routing.get("coding", "auto")
     search_agent = routing.get("web_search", "gemini")
     text_agent = routing.get("text", "gemini")
+    customs = _custom_coding_agents()
+    custom_hint = (
+        "、或已注册自定义 Agent " + " / ".join(f"**`{c}`**" for c in customs)
+        if customs
+        else ""
+    )
     flex_desc = (
-        "按任务特点灵活分配给 **`kimi`**（中文理解与快速实现）、**`cursor`**（IDE 级文件编辑与重构）或 **`claude`**（代码审查与细致改写）"
+        "按任务特点灵活分配给 **`gemini`**（反重力 Gemini 常规开发与改写）、**`kimi`**（中文理解与快速实现）、**`cursor`**（IDE 级文件编辑与重构）"
+        + custom_hint
+        + "（不要分配给 `claude`）"
         if coding_mode == "auto"
         else f"分配给 **`{coding_mode}`**"
     )
@@ -486,7 +510,7 @@ def _build_planner_prompt(goal: str, cwd: str, routing: dict[str, str], default_
         f"## 工作目录\n{cwd}\n\n"
         "## 团队分工规则（必须严格遵守，节省高端额度）\n"
         f"1. **仅最难的核心编程任务**（复杂算法设计、高危跨模块架构重构、疑难并发/底层 Bug 攻关）：将 `difficulty` 标为 `hard`，分配给 **`{hard_agent}`**。\n"
-        f"2. **常规与中低难度编程、UI 调整、脚手架、单元测试、常规代码审查**（`coding`、`testing`、`review`）：将 `difficulty` 标为 `normal` 或 `easy`，不要占用 `{hard_agent}`，请{flex_desc}。\n"
+        f"2. **常规与中低难度编程、UI 调整、脚手架、单元测试、常规代码审查**（`coding`、`testing`、`review`）：将 `difficulty` 标为 `normal` 或 `easy`，不要占用 `{hard_agent}`，也不要使用 `claude`，请{flex_desc}。\n"
         f"3. **网页搜索 / 最新资料检索 / 技术调研 / 文本总结 / 文档与文案撰写**（`web_search`、`research`、`text`）：分配给 **`{search_agent}` / `{text_agent}`**。\n"
         "4. 步骤数量控制在 1~6 个之间，切忌过度拆分；没有先后依赖的步骤请将 `depends_on` 设为空数组以便 Host 并行执行。\n"
         "5. 每个步骤的 `prompt` 必须自包含、用简体中文清晰写出具体操作对象和预期产出；如果依赖上游步骤，只需说明如何利用上游结果即可（Host 会自动把上游产出注入上下文）。\n"
@@ -501,7 +525,7 @@ def format_workflow_summary_zh(wf: WorkflowState) -> str:
         f"### 🤖 自动规划工作流报告：`{wf.workflow_id}`",
         f"- **任务标题**：{wf.title or wf.goal[:60]}",
         f"- **当前状态**：{status_label}（`{wf.status}`）",
-        f"- **分工策略**：规划=`{wf.planner_agent}` · 高难核心编程=`{wf.routing.get('coding_hard', 'codex')}` · 常规编程=`{'灵活(kimi/cursor/claude)' if wf.routing.get('coding', 'auto') == 'auto' else wf.routing.get('coding')}` · 网页搜索/文本=`{wf.routing.get('web_search', 'gemini')}`",
+        f"- **分工策略**：规划=`{wf.planner_agent}` · 高难核心编程=`{wf.routing.get('coding_hard', 'codex')}` · 常规编程=`{'灵活(反重力Gemini/kimi/cursor)' if wf.routing.get('coding', 'auto') == 'auto' else wf.routing.get('coding')}` · 网页搜索/文本=`{wf.routing.get('web_search', 'gemini')}`",
         f"- **工作目录**：`{wf.cwd}`",
     ]
     if wf.duration_ms is not None:
@@ -759,15 +783,21 @@ class WorkflowEngine:
 
         wdir = self.wf_store.resolve_workflow_dir(wf.workflow_id)
         schema_path = wdir / "plan_schema.json"
+        dynamic_schema = json.loads(json.dumps(PLAN_OUTPUT_SCHEMA))
+        agent_enum = list(dynamic_schema["properties"]["steps"]["items"]["properties"]["agent"]["enum"])
+        for custom_name in _custom_coding_agents():
+            if custom_name not in agent_enum:
+                agent_enum.append(custom_name)
+        dynamic_schema["properties"]["steps"]["items"]["properties"]["agent"]["enum"] = agent_enum
         schema_path.write_text(
-            json.dumps(PLAN_OUTPUT_SCHEMA, ensure_ascii=False, indent=2),
+            json.dumps(dynamic_schema, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 
         health_cache: dict[str, bool] = {}
         planner_agent = wf.planner_agent
         if planner_agent != "mock" and not _check_agent_ready(planner_agent, health_cache):
-            for fb in ("codex", "cursor", "claude", "kimi", "gemini"):
+            for fb in ("codex", "gemini", "cursor", "kimi", *_custom_coding_agents()):
                 if _check_agent_ready(fb, health_cache):
                     self._log(wf, f"规划 Agent {planner_agent} 不可用，自动改用 {fb} 进行规划。")
                     planner_agent = fb
@@ -846,7 +876,7 @@ class WorkflowEngine:
             difficulty = str(item.get("difficulty") or "normal").strip().lower()
             if difficulty not in ("hard", "normal", "easy"):
                 difficulty = "normal"
-            suggested = str(item.get("agent") or "kimi").strip().lower()
+            suggested = str(item.get("agent") or "gemini").strip().lower()
             assigned_agent, routing_note = _resolve_step_agent(
                 category, difficulty, suggested, wf.routing, health_cache
             )

@@ -150,6 +150,20 @@ class CustomCliAdapter(BaseAgentAdapter):
         ev_type = str(data.get("type") or data.get("kind") or "")
         sid = data.get("session_id") or data.get("thread_id") or data.get("sessionId")
         text = data.get("text") or data.get("content") or data.get("result")
+        if not text and isinstance(data.get("message"), dict):
+            msg_content = data["message"].get("content")
+            if isinstance(msg_content, str):
+                text = msg_content
+            elif isinstance(msg_content, list):
+                parts = [
+                    b.get("text", "")
+                    for b in msg_content
+                    if isinstance(b, dict) and isinstance(b.get("text"), str)
+                ]
+                text = "".join(parts)
+        errors = data.get("errors")
+        if not text and isinstance(errors, list) and errors:
+            text = "; ".join(str(e) for e in errors)
 
         if ev_type in ("init", "thread.started", "system"):
             return NormalizedEvent(kind="init", session_id=sid, model=data.get("model"), raw=data)
@@ -166,7 +180,14 @@ class CustomCliAdapter(BaseAgentAdapter):
         if ev_type in ("assistant", "assistant_message", "message"):
             return NormalizedEvent(kind="assistant_message", session_id=sid, text=str(text or ""), raw=data)
         if ev_type in ("result", "turn.completed"):
-            return NormalizedEvent(kind="result", session_id=sid, text=str(text or ""), raw=data)
+            is_err = bool(data.get("is_error"))
+            return NormalizedEvent(
+                kind="error" if is_err else "result",
+                session_id=sid,
+                text=str(text or ""),
+                is_error=is_err,
+                raw=data,
+            )
         if ev_type in ("error", "turn.failed"):
             return NormalizedEvent(
                 kind="error",

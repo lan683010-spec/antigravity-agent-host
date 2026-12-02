@@ -369,8 +369,8 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "start_auto_workflow",
-        "title": "Start Autonomous Multi-Agent Workflow (Codex Plan -> Hard=Codex, Normal=Flexible, Web/Text=Gemini)",
-        "description": "Token-saving Host autopilot: ONE call lets Codex plan a structured task outline with difficulty tiers, then Host autonomously routes only the hardest core coding to Codex, regular coding flexibly to Kimi/Cursor/Claude, and web-search/text/research to Gemini.",
+        "title": "Start Autonomous Multi-Agent Workflow (Default Mode: Codex Plan -> Hard=Codex, Normal=Antigravity Gemini/Kimi/Cursor, Web/Text=Gemini)",
+        "description": "Default token-saving Host autopilot (use by default unless user requests otherwise): ONE call lets Codex plan a structured task outline with difficulty tiers, then Host autonomously routes only the hardest core coding to Codex, regular coding flexibly to Antigravity Gemini / Kimi / Cursor (and registered custom agents, without Claude), and web-search/text/research to Gemini.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -409,7 +409,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "coding_agent": {
                     "type": "string",
-                    "description": "Agent for normal/easy coding steps ('auto' for flexible kimi/cursor/claude, or explicit agent name).",
+                    "description": "Agent for normal/easy coding steps ('auto' for flexible Antigravity Gemini / kimi / cursor / custom agents, or explicit agent name).",
                 },
                 "research_agent": {
                     "type": "string",

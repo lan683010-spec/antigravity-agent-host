@@ -371,7 +371,7 @@
     </div>
     <div class="health-bar" id="health-bar"></div>
     <div style="display:flex;gap:6px;flex-wrap:wrap">
-      <button class="btn autopilot" id="open-autopilot-btn" title="Codex自动出大纲 → Codex编程 + Gemini搜索/文本（0主控Token）">🤖 自动规划执行</button>
+      <button class="btn autopilot" id="open-autopilot-btn" title="默认自动规划：Codex自动出大纲 → 最难编程归Codex，常规编程灵活分给反重力Gemini/Kimi/Cursor，网页搜索与文本归Gemini（0主控Token）">🤖 自动规划执行</button>
       <button class="btn gemini-desk" id="open-gemini-desk-btn" style="display:none" title="启动本机 Gemini 桌面版应用">✨ Gemini 桌面版</button>
       <button class="btn primary" id="open-dispatch-btn">+ 派发单任务</button>
     </div>
@@ -397,8 +397,8 @@
 
     <div class="main">
       <div class="tabs">
-        <button class="tab" data-tab="autopilot">0. 🤖 自动规划流水线</button>
-        <button class="tab active" data-tab="command">1. 主控如何命令 (Command)</button>
+        <button class="tab active" data-tab="autopilot">0. 🤖 自动规划流水线</button>
+        <button class="tab" data-tab="command">1. 主控如何命令 (Command)</button>
         <button class="tab" data-tab="stream">2. 实时运行过程 (Live Stream)</button>
         <button class="tab" data-tab="diff">3. 代码变更 (Git Diff)</button>
         <button class="tab" data-tab="result">4. 最终结果 (Result)</button>
@@ -461,7 +461,7 @@
         <button class="btn" id="close-ap-modal-btn">✕</button>
       </div>
       <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:10px;line-height:1.5">
-        <strong>Codex</strong> 先规划任务大纲并评估难度：<strong>仅最难的核心编程</strong>交给 <strong>Codex</strong>，常规编程灵活分配给 <strong>Kimi / Cursor / Claude</strong>，<strong>网页搜索/文本调研</strong>分配给 <strong>Gemini</strong>，全程零反重力主控 Token 消耗。
+        <strong>Codex</strong> 先规划任务大纲并评估难度：<strong>仅最难的核心编程</strong>交给 <strong>Codex</strong>，常规编程灵活分配给 <strong>反重力 Gemini / Kimi / Cursor</strong>（及已注册自定义 Agent），<strong>网页搜索/文本调研</strong>分配给 <strong>Gemini</strong>，全程零反重力主控 Token 消耗。
       </div>
       <div class="form-row">
         <label>任务标题（可选）</label>
@@ -475,10 +475,10 @@
         <div class="form-row" style="flex:1">
           <label>常规编程分配（最难默认归 Codex）</label>
           <select id="ap-coding">
-            <option value="auto" selected>灵活自动（Kimi/Cursor/Claude，最难归Codex）</option>
+            <option value="auto" selected>灵活自动（反重力Gemini/Kimi/Cursor，最难归Codex）</option>
+            <option value="gemini">固定 反重力 Gemini</option>
             <option value="kimi">固定 Kimi Code</option>
             <option value="cursor">固定 Cursor</option>
-            <option value="claude">固定 Claude Code</option>
             <option value="codex">全部用 Codex</option>
           </select>
         </div>
@@ -720,7 +720,7 @@
     selectedWorkflowId: null,
     selectedWorkflow: null,
     workflows: [],
-    routing: { planner: "codex", coding: "codex", web_search: "gemini", text: "gemini" },
+    routing: { planner: "codex", coding_hard: "codex", coding: "auto", web_search: "gemini", text: "gemini" },
     geminiDesktopAvailable: false,
     events: [],
     diff: "",
@@ -733,7 +733,7 @@
     noticeError: false,
     health: [],
     filterAgent: "all",
-    activeTab: "command",
+    activeTab: "autopilot",
   };
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -938,7 +938,7 @@
   function renderAutopilotTab(box) {
     const r = state.routing || {};
     const wf = state.selectedWorkflow;
-    const normalLabel = (r.coding || "auto") === "auto" ? "灵活(kimi/cursor/claude)" : r.coding;
+    const normalLabel = (r.coding || "auto") === "auto" ? "灵活(反重力Gemini/kimi/cursor)" : r.coding;
     const diffZh = (d) => ({ hard: "🔥 高难核心", normal: "⚡ 常规", easy: "🌿 轻量" }[d] || "⚡ 常规");
     const routingHtml = `
       <div class="routing-bar">
@@ -965,7 +965,7 @@
       box.innerHTML = routingHtml + `
         <div class="card">
           <div class="card-h"><span>尚无自动规划流水线</span></div>
-          <p style="margin:6px 0;color:var(--text-secondary)">点击右上角 <strong>「🤖 自动规划执行」</strong>，只需输入一句任务目标，Host 会先自动让 <strong>Codex</strong> 出大纲，再自动把编程分给 <strong>Codex</strong>、把网页搜索/文本分给 <strong>Gemini</strong>，全程零反重力主控 Token 消耗。</p>
+          <p style="margin:6px 0;color:var(--text-secondary)">点击右上角 <strong>「🤖 自动规划执行」</strong>，只需输入一句任务目标，Host 会先自动让 <strong>Codex</strong> 出大纲，<strong>最难核心编程</strong>交给 Codex，常规编程灵活分配给 <strong>反重力 Gemini / Kimi / Cursor</strong>（及自定义 Agent），网页搜索/文本交给 <strong>Gemini</strong>，全程零反重力主控 Token 消耗。</p>
         </div>
       `;
       return;

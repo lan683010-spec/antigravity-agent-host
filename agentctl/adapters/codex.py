@@ -48,6 +48,20 @@ class CodexAdapter(BaseAgentAdapter):
                     return [str(sibling_cmd)], env_overrides
             return [found], env_overrides
 
+        if os.name == "nt":
+            local_appdata = os.environ.get("LOCALAPPDATA")
+            if local_appdata:
+                codex_bin_root = Path(local_appdata) / "OpenAI" / "Codex" / "bin"
+                if codex_bin_root.is_dir():
+                    desktop_exes = [
+                        p
+                        for p in codex_bin_root.glob("*/codex.exe")
+                        if p.is_file()
+                    ]
+                    if desktop_exes:
+                        desktop_exes.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                        return [str(desktop_exes[0])], env_overrides
+
         raise FileNotFoundError(
             "OpenAI Codex CLI (`codex`) not found. "
             "Install via: npm.cmd install -g @openai/codex"
@@ -79,7 +93,6 @@ class CodexAdapter(BaseAgentAdapter):
             "--color",
             "never",
             "--skip-git-repo-check",
-            "--trust",
             "-C",
             effective_cwd,
             "-o",
@@ -118,7 +131,6 @@ class CodexAdapter(BaseAgentAdapter):
             "resume",
             "--json",
             "--skip-git-repo-check",
-            "--trust",
             "-o",
             str(final_message_path),
             *self._sandbox_flags(sandbox, is_resume=True),
