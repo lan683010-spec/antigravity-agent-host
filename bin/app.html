@@ -40,14 +40,153 @@
     overflow: hidden;
   }
   .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 14px;
+    padding: 9px 14px;
     background: var(--bg-secondary);
     border-bottom: 1px solid var(--border-color);
     gap: 10px;
     flex-wrap: wrap;
+  }
+  .topbar-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .autopilot-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px 4px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+    border: 1px solid var(--border-color);
+    background: rgba(148, 163, 184, 0.14);
+    color: var(--text-secondary);
+    transition: all 0.18s ease;
+  }
+  .autopilot-toggle.on {
+    background: rgba(168, 85, 247, 0.22);
+    border-color: rgba(168, 85, 247, 0.65);
+    color: #e9d5ff;
+    box-shadow: 0 0 10px rgba(168, 85, 247, 0.22);
+  }
+  .toggle-track {
+    width: 28px;
+    height: 15px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.45);
+    position: relative;
+    transition: background 0.18s ease;
+    flex-shrink: 0;
+  }
+  .autopilot-toggle.on .toggle-track {
+    background: #10b981;
+  }
+  .toggle-thumb {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: #ffffff;
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    transition: transform 0.18s ease;
+  }
+  .autopilot-toggle.on .toggle-thumb {
+    transform: translateX(13px);
+  }
+  .quota-topbar-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .quota-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    border: 1px solid rgba(245, 158, 11, 0.65);
+    background: rgba(245, 158, 11, 0.18);
+    color: #fde68a;
+    cursor: pointer;
+  }
+  .quota-pill.alert {
+    border-color: rgba(239, 68, 68, 0.75);
+    background: rgba(239, 68, 68, 0.22);
+    color: #fecaca;
+    animation: quotaPulse 1.8s infinite;
+  }
+  .quota-pill.waiting {
+    border-color: rgba(56, 189, 248, 0.7);
+    background: rgba(56, 189, 248, 0.18);
+    color: #bae6fd;
+  }
+  .quota-pill-dismiss {
+    background: transparent;
+    border: none;
+    color: inherit;
+    opacity: 0.7;
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 12px;
+    line-height: 1;
+  }
+  .quota-pill-dismiss:hover { opacity: 1; }
+  @keyframes quotaPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45); }
+    50% { box-shadow: 0 0 0 5px rgba(239, 68, 68, 0); }
+  }
+  .btn.warning {
+    background: rgba(245, 158, 11, 0.22);
+    border-color: rgba(245, 158, 11, 0.65);
+    color: #fcd34d;
+  }
+  .quota-decision-card {
+    border: 2px solid #f59e0b;
+    background: rgba(245, 158, 11, 0.12);
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+  }
+  .quota-decision-card.waiting {
+    border-color: #38bdf8;
+    background: rgba(56, 189, 248, 0.11);
+  }
+  .quota-decision-card h3 {
+    margin: 0 0 8px;
+    font-size: 14px;
+    color: #fcd34d;
+  }
+  .quota-decision-card.waiting h3 { color: #7dd3fc; }
+  .quota-action-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  .quota-select {
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 11.5px;
   }
   .brand {
     display: flex;
@@ -151,6 +290,8 @@
   .status-badge.running { background: rgba(56, 189, 248, 0.2); color: #38bdf8; }
   .status-badge.completed { background: rgba(16, 185, 129, 0.2); color: #34d399; }
   .status-badge.failed, .status-badge.timeout { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+  .status-badge.awaiting_quota_decision, .status-badge.quota_paused { background: rgba(245, 158, 11, 0.24); color: #fcd34d; }
+  .status-badge.waiting_for_quota { background: rgba(56, 189, 248, 0.24); color: #7dd3fc; }
   .status-badge.cancelled { background: rgba(148, 163, 184, 0.2); color: #94a3b8; }
   .task-snippet {
     font-size: 12px;
@@ -321,6 +462,7 @@
   .step-card.running { border-left-color: #38bdf8; }
   .step-card.completed { border-left-color: #10b981; }
   .step-card.failed { border-left-color: #ef4444; }
+  .step-card.quota_paused { border-left-color: #f59e0b; background: rgba(245, 158, 11, 0.08); }
   .step-card.skipped { border-left-color: #94a3b8; opacity: 0.75; }
   .wf-log-list { font-family: var(--mono); font-size: 11px; max-height: 150px; overflow-y: auto; background: rgba(0,0,0,0.25); border-radius: 6px; padding: 8px; }
   .row-between { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
@@ -340,8 +482,13 @@
       <span id="live-indicator" style="font-size:11px;font-weight:400;color:var(--text-secondary)">● Ready</span>
     </div>
     <div class="health-pills" id="health-bar"></div>
-    <div style="display:flex;gap:6px;flex-wrap:wrap">
-      <button class="btn autopilot" id="open-autopilot-btn" title="默认自动规划：Codex出大纲 → 最难编程归Codex，常规编程灵活分给反重力Gemini/Kimi/Cursor，网页搜索与文本归Gemini">🤖 自动规划执行</button>
+    <div class="topbar-right">
+      <div class="quota-topbar-group" id="quota-countdown-bar"></div>
+      <button class="autopilot-toggle on" id="autopilot-toggle-btn" role="switch" aria-checked="true" title="固定开关：点击即可开启或关闭 Host Autopilot 自动规划协同模式">
+        <span class="toggle-track"><span class="toggle-thumb"></span></span>
+        <span id="autopilot-toggle-label">🤖 启用 Host Autopilot 模式：开</span>
+      </button>
+      <button class="btn autopilot" id="open-autopilot-btn" title="新建自动规划：Codex规划+深度研究+最难编程，常规编程灵活分给反重力Gemini/Kimi/Cursor，网页搜索与文本归Gemini">🚀 新建自动规划</button>
       <button class="btn gemini-desk" id="open-gemini-desk-btn" style="display:none" title="启动本机 Gemini 桌面版应用">✨ Gemini 桌面版</button>
       <button class="btn primary" id="open-dispatch-btn">+ 派发单任务</button>
     </div>
@@ -421,7 +568,7 @@
       <button class="btn" id="close-ap-modal-btn">✕</button>
     </div>
     <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:10px;line-height:1.5">
-      <strong>Codex</strong> 先规划大纲并标出难度；<strong>仅最难的核心编程</strong>交给 <strong>Codex</strong>，常规编程灵活分配给 <strong>反重力 Gemini / Kimi / Cursor</strong>（及已注册自定义 Agent），网页搜索与文本整理交给 <strong>Gemini</strong>，全程本地自动执行省 Token。
+      <strong>Codex</strong> 负责任务大纲规划、<strong>🔬 深度研究</strong>与<strong>🔥 最难核心编程</strong>；常规编程灵活分配给 <strong>反重力 Gemini / Kimi / Cursor</strong>（及自定义 Agent），<strong>🌐 网页搜索/常规文本</strong>交给 <strong>Gemini</strong>。若任一 Agent 额度为 0，会自动暂停并显示恢复倒计时供你选择「继续等待」或「切换 Agent」。
     </div>
     <div class="form-row">
       <label>任务标题（可选）</label>
@@ -450,12 +597,22 @@
         </select>
       </div>
     </div>
-    <div class="form-row">
-      <label>默认沙箱权限</label>
-      <select id="ap-sandbox">
-        <option value="workspace-write" selected>✍️ workspace-write（允许修改工作区）</option>
-        <option value="read-only">🔒 read-only（仅只读调研与规划）</option>
-      </select>
+    <div class="row-between" style="gap:8px">
+      <div class="form-row" style="flex:1">
+        <label>默认沙箱权限</label>
+        <select id="ap-sandbox">
+          <option value="workspace-write" selected>✍️ workspace-write（允许修改工作区）</option>
+          <option value="read-only">🔒 read-only（仅只读调研与规划）</option>
+        </select>
+      </div>
+      <div class="form-row" style="flex:1">
+        <label>Agent 额度为 0 时</label>
+        <select id="ap-quota-policy">
+          <option value="ask" selected>🔔 提示我选择（继续等待 / 切换 Agent）</option>
+          <option value="wait">⏳ 自动继续等待恢复后续跑</option>
+          <option value="switch">🔀 自动切换备用 Agent</option>
+        </select>
+      </div>
     </div>
     <div class="form-row" style="display:flex;align-items:center;gap:8px">
       <input type="checkbox" id="ap-auto-exec" checked style="width:auto" />
@@ -484,7 +641,7 @@
     const saved = disclosureStates.get(key) || [];
     container.querySelectorAll("details").forEach((detail, index) => { detail.open = !!saved[index]; });
   }
-  const statusZh = (status) => ({pending:"等待启动",running:"正在执行",completed:"已完成",failed:"执行失败",timeout:"执行超时",cancelled:"已取消"}[status] || "状态未知");
+  const statusZh = (status) => ({pending:"等待启动",running:"正在执行",completed:"已完成",failed:"执行失败",timeout:"执行超时",cancelled:"已取消",quota_paused:"额度耗尽暂停"}[status] || "状态未知");
   const sandboxZh = (mode) => ({
     "read-only":"🔒 只读安全模式：仅允许查看与分析代码，禁止修改任何文件",
     "workspace-write":"✍️ 工作区读写模式：允许在项目目录内修改代码并执行测试",
@@ -679,7 +836,9 @@
     selectedWorkflowId: null,
     selectedWorkflow: null,
     workflows: [],
-    routing: { planner: "codex", coding_hard: "codex", coding: "auto", web_search: "gemini", text: "gemini" },
+    routing: { planner: "codex", deep_research: "codex", coding_hard: "codex", coding: "auto", web_search: "gemini", text: "gemini" },
+    hostSettings: { autopilot_enabled: true, quota_policy: "ask", probe_interval_sec: 300 },
+    quotaStates: {},
     geminiDesktopAvailable: false,
     events: [],
     diff: "",
@@ -695,6 +854,116 @@
     pending: new Map(),
     connected: false,
   };
+
+  function formatCountdownZh(sec) {
+    if (sec == null || Number.isNaN(Number(sec))) return "未返回精确时间（定时检测）";
+    const s = Math.max(0, Math.floor(Number(sec)));
+    if (s === 0) return "即将恢复";
+    const days = Math.floor(s / 86400);
+    const hrs = Math.floor((s % 86400) / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    if (days > 0) return `${days}天 ${pad(hrs)}:${pad(mins)}:${pad(rem)}`;
+    if (hrs > 0) return `${pad(hrs)}:${pad(mins)}:${pad(rem)}`;
+    return `${pad(mins)}:${pad(rem)}`;
+  }
+
+  function calcRemainingSec(epoch) {
+    if (typeof epoch !== "number" || !Number.isFinite(epoch)) return null;
+    return Math.max(0, Math.floor(epoch - Date.now() / 1000));
+  }
+
+  function tickCountdowns() {
+    document.querySelectorAll(".live-cd[data-epoch]").forEach((el) => {
+      const epoch = Number(el.getAttribute("data-epoch"));
+      if (!Number.isFinite(epoch)) return;
+      el.textContent = formatCountdownZh(calcRemainingSec(epoch));
+    });
+  }
+
+  function renderTopbarControls() {
+    const enabled = state.hostSettings?.autopilot_enabled !== false;
+    const toggleBtn = document.getElementById("autopilot-toggle-btn");
+    const toggleLbl = document.getElementById("autopilot-toggle-label");
+    if (toggleBtn && toggleLbl) {
+      toggleBtn.classList.toggle("on", enabled);
+      toggleBtn.setAttribute("aria-checked", String(enabled));
+      toggleLbl.textContent = enabled ? "🤖 启用 Host Autopilot 模式：开" : "🤖 启用 Host Autopilot 模式：关";
+    }
+
+    const qBar = document.getElementById("quota-countdown-bar");
+    if (!qBar) return;
+    const entries = Object.entries(state.quotaStates || {});
+    const activeQuotaWfs = (state.workflows || []).filter(
+      (w) => (w.status === "awaiting_quota_decision" || w.status === "waiting_for_quota") && w.quota_wait
+    );
+    const merged = new Map();
+    for (const [ag, info] of entries) {
+      merged.set(ag, { ...info, agent: ag });
+    }
+    for (const w of activeQuotaWfs) {
+      const ag = w.quota_wait.agent || w.planner_agent || "agent";
+      merged.set(ag, {
+        ...(merged.get(ag) || {}),
+        ...w.quota_wait,
+        agent: ag,
+        workflow_id: w.workflow_id,
+        mode: w.status === "waiting_for_quota" ? "waiting" : "awaiting_decision",
+      });
+    }
+
+    if (!merged.size) {
+      qBar.innerHTML = "";
+      return;
+    }
+
+    qBar.innerHTML = [...merged.values()].map((item) => {
+      const hasEpoch = typeof item.resume_at_epoch === "number" && Number.isFinite(item.resume_at_epoch);
+      const cdText = hasEpoch ? formatCountdownZh(calcRemainingSec(item.resume_at_epoch)) : "定时检测中";
+      const cdSpan = hasEpoch
+        ? `<span class="live-cd" data-epoch="${item.resume_at_epoch}">${esc(cdText)}</span>`
+        : `<span>${esc(cdText)}</span>`;
+      const cls = item.mode === "awaiting_decision" ? "alert" : (item.mode === "waiting" ? "waiting" : "");
+      const prefix = item.mode === "awaiting_decision"
+        ? `⚠️ ${esc(item.agent)} 额度为0 · 点此选择`
+        : (item.mode === "waiting" ? `⏳ 等待 ${esc(item.agent)} 恢复` : `⏳ ${esc(item.agent)} 额度恢复`);
+      const tip = item.resume_at
+        ? `预计恢复时间：${item.resume_at}（点击跳转处理）`
+        : (item.error || "额度已耗尽，点击查看或选择处理方式");
+      return `<span class="quota-pill ${cls}" data-wf-id="${esc(item.workflow_id || "")}" data-agent="${esc(item.agent)}" title="${esc(tip)}">
+        <span>${prefix}：</span>${cdSpan}
+        <button class="quota-pill-dismiss" data-clear-agent="${esc(item.agent)}" title="清除此额度倒计时提示" aria-label="清除">×</button>
+      </span>`;
+    }).join("");
+
+    qBar.querySelectorAll(".quota-pill").forEach((pill) => {
+      pill.addEventListener("click", (e) => {
+        if (e.target.closest(".quota-pill-dismiss")) return;
+        const wfId = pill.getAttribute("data-wf-id");
+        if (wfId) {
+          state.selectedWorkflowId = wfId;
+          state.selectedWorkflow = state.workflows.find((w) => w.workflow_id === wfId) || state.selectedWorkflow;
+        }
+        state.activeTab = "autopilot";
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.getAttribute("data-tab") === "autopilot"));
+        renderActiveTab();
+      });
+    });
+    qBar.querySelectorAll(".quota-pill-dismiss").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const ag = btn.getAttribute("data-clear-agent");
+        try {
+          const res = await sendRpc("tools/call", {
+            name: "control_auto_workflow",
+            arguments: { action: "clear_quota", agent: ag },
+          });
+          if (res?.structuredContent) updateFromSnapshot(res.structuredContent);
+        } catch (_) {}
+      });
+    });
+  }
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
@@ -769,6 +1038,8 @@
       }
     }
     if (snap.routing) state.routing = snap.routing;
+    if (snap.hostSettings) state.hostSettings = snap.hostSettings;
+    if (snap.quotaStates && typeof snap.quotaStates === "object") state.quotaStates = snap.quotaStates;
     if (typeof snap.geminiDesktopAvailable === "boolean") {
       state.geminiDesktopAvailable = snap.geminiDesktopAvailable;
     }
@@ -921,6 +1192,7 @@
       return `<span class="pill ${cls}" title="${esc(h.executable || h.error || '')}">${icon} ${esc(h.agent)}</span>`;
     }).join("");
 
+    renderTopbarControls();
     renderTaskList(state.tasks || []);
 
     renderActiveTab();
@@ -931,6 +1203,8 @@
       pending: "等待规划",
       planning: "正在规划任务大纲",
       awaiting_approval: "大纲就绪 · 等待批准",
+      awaiting_quota_decision: "⚠️ 额度为 0 · 等待你选择",
+      waiting_for_quota: "⏳ 等待额度恢复中（恢复后自动续跑）",
       running: "Host 全自动执行中",
       completed: "全流程已完成",
       failed: "部分步骤失败",
@@ -941,6 +1215,7 @@
   function categoryZh(cat) {
     return ({
       web_search: "🌐 网页搜索",
+      deep_research: "🔬 深度研究",
       research: "🔎 资料调研",
       text: "📝 文本/文档",
       coding: "💻 编程开发",
@@ -953,6 +1228,49 @@
     return ({ hard: "🔥 高难核心", normal: "⚡ 常规", easy: "🌿 轻量" })[d] || "⚡ 常规";
   }
 
+  function renderQuotaCard(wf) {
+    if (!wf || !wf.quota_wait || !["awaiting_quota_decision", "waiting_for_quota"].includes(wf.status)) {
+      return "";
+    }
+    const qw = wf.quota_wait;
+    const isWaiting = wf.status === "waiting_for_quota";
+    const hasEpoch = typeof qw.resume_at_epoch === "number" && Number.isFinite(qw.resume_at_epoch);
+    const cdHtml = hasEpoch
+      ? `<strong class="live-cd" data-epoch="${qw.resume_at_epoch}">${esc(formatCountdownZh(calcRemainingSec(qw.resume_at_epoch)))}</strong>`
+      : `<strong>CLI 未提供精确重置时间（每 ${state.hostSettings?.probe_interval_sec || 300} 秒自动检测）</strong>`;
+    const backups = Array.isArray(qw.available_backups) && qw.available_backups.length
+      ? qw.available_backups
+      : ["gemini", "kimi", "cursor"].filter((x) => x !== qw.agent);
+    const preferredBackup = (state.selectedBackupAgent && backups.includes(state.selectedBackupAgent))
+      ? state.selectedBackupAgent
+      : (qw.suggested_backup || backups[0] || "");
+    const selectOpts = backups.map((ag) =>
+      `<option value="${esc(ag)}" ${ag === preferredBackup ? "selected" : ""}>${esc(ag)}${ag === qw.suggested_backup ? "（推荐）" : ""}</option>`
+    ).join("");
+
+    return `
+      <div class="quota-decision-card ${isWaiting ? "waiting" : ""}">
+        <h3>${isWaiting
+          ? `⏳ 已开启「继续等待模式」：正在后台等待 ${esc(qw.agent)} 额度恢复`
+          : `⚠️ ${esc(qw.agent)} 额度已耗尽（额度为 0），请选择处理方式`}</h3>
+        <div class="zh-text" style="font-size:12.5px">
+          <div><strong>暂停位置：</strong>${qw.phase === "planning" ? "任务大纲规划" : `步骤 [${esc(qw.step_id || "")}] ${esc(qw.step_title || "")}`}</div>
+          <div><strong>预计恢复时间：</strong>${esc(qw.resume_at || "未返回精确时间")} · <strong>距离恢复倒计时：</strong>${cdHtml}</div>
+          ${qw.error ? `<div style="margin-top:4px;font-size:11.5px;color:var(--text-secondary)">报错摘录：${esc(qw.error)}</div>` : ""}
+          ${isWaiting ? `<div style="margin-top:4px;color:#bae6fd">✅ Host 将持续守望至额度恢复，恢复后立即自动续跑该步骤与后续全部步骤，直到任务彻底完成或中间出现需要你决策的问题。</div>` : ""}
+        </div>
+        <div class="quota-action-row">
+          ${!isWaiting ? `<button class="btn warning wf-act-btn" data-act="wait_quota">⏳ 继续等待（恢复后自动续跑至完成）</button>` : ""}
+          ${backups.length ? `
+            <select class="quota-select" id="quota-switch-select">${selectOpts}</select>
+            <button class="btn primary" id="wf-switch-agent-btn">🔀 ${isWaiting ? "改为切换 Agent 立即继续" : "切换 Agent 立即继续"}</button>
+          ` : ""}
+          <button class="btn danger wf-act-btn" data-act="stop">⏹ 终止工作流</button>
+        </div>
+      </div>
+    `;
+  }
+
   function renderAutopilotTab(view) {
     const r = state.routing || {};
     const wf = state.selectedWorkflow;
@@ -961,6 +1279,7 @@
       <div class="routing-bar">
         <strong>🤖 当前灵活分工策略：</strong>
         <span class="pill">大纲规划: ${esc(r.planner || "codex")}</span>
+        <span class="pill">🔬 深度研究: ${esc(r.deep_research || "codex")}</span>
         <span class="pill">🔥 最难编程: ${esc(r.coding_hard || "codex")}</span>
         <span class="pill">⚡ 常规编程: ${esc(normalLabel)}</span>
         <span class="pill">🌐 搜索/文本: ${esc(r.web_search || "gemini")}</span>
@@ -982,7 +1301,7 @@
       view.innerHTML = routingHtml + `
         <div class="card">
           <div class="card-title">尚无自动规划流水线</div>
-          <p style="margin:6px 0;color:var(--text-secondary)">点击右上角 <strong>「🤖 自动规划执行」</strong>，输入任务目标后：<strong>Codex</strong> 先规划大纲，<strong>最难核心编程</strong>交给 Codex，常规编程灵活分配给 <strong>反重力 Gemini / Kimi / Cursor</strong>（及自定义 Agent），网页搜索与文本交给 <strong>Gemini</strong>，全程后台自动化省 Token。</p>
+          <p style="margin:6px 0;color:var(--text-secondary)">点击右上角开关可随时开启/关闭 <strong>Host Autopilot 模式</strong>，或点 <strong>「🚀 新建自动规划」</strong> 直接发起流水线：<strong>Codex</strong> 负责规划、<strong>🔬 深度研究</strong>与<strong>🔥 最难核心编程</strong>，常规编程灵活分给 <strong>反重力 Gemini / Kimi / Cursor</strong>，网页搜索与文本交给 <strong>Gemini</strong>。</p>
         </div>
       `;
       return;
@@ -1015,6 +1334,7 @@
     view.innerHTML = `
       ${routingHtml}
       ${wfListHtml}
+      ${renderQuotaCard(wf)}
       <div class="card zh-card">
         <div class="row-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
           <div>
@@ -1028,7 +1348,7 @@
             ${wf.planner_task_id ? `<button class="btn jump-task-btn" data-task-id="${esc(wf.planner_task_id)}">📋 看规划过程</button>` : ""}
             ${wf.status === "awaiting_approval" ? `<button class="btn primary wf-act-btn" data-act="approve">✅ 批准并全自动执行</button>` : ""}
             ${wf.status === "failed" || wf.status === "cancelled" ? `<button class="btn primary wf-act-btn" data-act="retry">🔁 重试失败步骤</button>` : ""}
-            ${wf.status === "planning" || wf.status === "running" ? `<button class="btn danger wf-act-btn" data-act="stop">⏹ 终止工作流</button>` : ""}
+            ${wf.status === "planning" || wf.status === "running" || wf.status === "waiting_for_quota" ? `<button class="btn danger wf-act-btn" data-act="stop">⏹ 终止工作流</button>` : ""}
             <button class="btn wf-act-btn" data-act="delete">🗑️ 删除</button>
           </div>
         </div>
@@ -1065,9 +1385,36 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
         if (res?.structuredContent) updateFromSnapshot(res.structuredContent);
       });
     });
+    const switchSel = view.querySelector("#quota-switch-select");
+    if (switchSel) {
+      switchSel.addEventListener("change", () => {
+        state.selectedBackupAgent = switchSel.value;
+      });
+    }
+    const switchBtn = view.querySelector("#wf-switch-agent-btn");
+    if (switchBtn) {
+      switchBtn.addEventListener("click", async () => {
+        const sel = view.querySelector("#quota-switch-select");
+        const target_agent = sel ? sel.value : undefined;
+        state.selectedBackupAgent = null;
+        const res = await sendRpc("tools/call", {
+          name: "control_auto_workflow",
+          arguments: {
+            action: "switch_agent",
+            workflow_id: wf.workflow_id,
+            target_agent,
+            wait_sec: 1.0,
+          },
+        });
+        if (res?.structuredContent) updateFromSnapshot(res.structuredContent);
+      });
+    }
   }
 
   function renderActiveTab() {
+    if (document.activeElement && document.activeElement.id === "quota-switch-select") {
+      return;
+    }
     const view = document.getElementById("tab-view");
     rememberDetails(view);
     if (state.activeTab === "autopilot") {
@@ -1187,6 +1534,25 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
   });
 
   const apModal = document.getElementById("autopilot-modal");
+  document.getElementById("autopilot-toggle-btn").addEventListener("click", async () => {
+    const nextEnabled = state.hostSettings?.autopilot_enabled === false;
+    try {
+      const res = await sendRpc("tools/call", {
+        name: "control_auto_workflow",
+        arguments: { action: "set_settings", autopilot_enabled: nextEnabled },
+      });
+      state.noticeError = false;
+      state.notice = nextEnabled
+        ? "已开启 Host Autopilot 模式（对话将默认使用自动规划协同）。"
+        : "已关闭 Host Autopilot 模式（对话将默认不使用自动规划）。";
+      if (res?.structuredContent) updateFromSnapshot(res.structuredContent);
+      else renderAll();
+    } catch (err) {
+      state.noticeError = true;
+      state.notice = "切换 Autopilot 模式失败：" + (err.message || String(err));
+      renderAll();
+    }
+  });
   document.getElementById("open-autopilot-btn").addEventListener("click", () => { apModal.style.display = "flex"; });
   document.getElementById("close-ap-modal-btn").addEventListener("click", () => { apModal.style.display = "none"; });
   document.getElementById("cancel-ap-modal-btn").addEventListener("click", () => { apModal.style.display = "none"; });
@@ -1197,6 +1563,7 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
     const sandbox = document.getElementById("ap-sandbox").value;
     const coding_agent = document.getElementById("ap-coding").value;
     const research_agent = document.getElementById("ap-research").value;
+    const quota_policy = document.getElementById("ap-quota-policy").value;
     const auto_execute = document.getElementById("ap-auto-exec").checked;
     apModal.style.display = "none";
     document.getElementById("ap-goal").value = "";
@@ -1208,7 +1575,9 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
         sandbox,
         coding_agent,
         research_agent,
+        quota_policy,
         auto_execute,
+        force: true,
         wait_sec: 1.5,
       },
     });
@@ -1230,20 +1599,25 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
     }
   });
 
-  // Auto-poll every 1.5s while a task or workflow is active
+  // Auto-poll every 1.5s while any task or workflow is active (including quota wait)
   setInterval(() => {
-    const wfActive = state.selectedWorkflow && ["pending", "planning", "running"].includes(state.selectedWorkflow.status);
+    const wfActive = (state.workflows || []).some((w) =>
+      ["pending", "planning", "running", "waiting_for_quota"].includes(w.status)
+    );
     if (state.connected && (state.selectedTask?.status === "running" || wfActive)) {
       refreshTask(state.selectedTaskId);
     }
   }, 1500);
+
+  // Live 1-second quota countdown tick without full re-render
+  setInterval(() => tickCountdowns(), 1000);
 
   // Initialize SEP-1865 MCP App handshake
   (async () => {
     try {
       const initRes = await sendRpc("ui/initialize", {
         protocolVersion: "2025-03-26",
-        appInfo: { name: "Agent Host", version: "1.0.0" },
+        appInfo: { name: "Agent Host", version: "1.4.0" },
         appCapabilities: {},
       });
       state.connected = true;
@@ -1254,13 +1628,6 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
       // Fallback if opened outside MCP App iframe
     }
   })();
-
-  // Auto-poll every 1.5s while a task is running
-  setInterval(() => {
-    if (state.connected && state.selectedTask?.status === "running") {
-      refreshTask(state.selectedTaskId);
-    }
-  }, 1500);
 })();
 </script>
 </body>

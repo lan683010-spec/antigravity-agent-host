@@ -1,12 +1,12 @@
 {
   "name": "agent-host",
   "displayName": "Agent Host (Multi-Agent Orchestrator)",
-  "version": "1.3.0",
-  "description": "Autonomous Codex-Host style multi-agent orchestrator for Antigravity. Defaults to Host Autopilot: Codex plans task outlines & leads hardest core coding, Antigravity Gemini / Kimi / Cursor / custom agents handle regular coding, and Gemini handles web search & text.",
+  "version": "1.4.0",
+  "description": "Autonomous Codex-Host style multi-agent orchestrator for Antigravity. Pinned top-right Host Autopilot toggle & live quota=0 recovery countdown (Wait-to-Resume or Switch Agent); Codex plans outlines, leads deep research & hardest core coding; Antigravity Gemini / Kimi / Cursor / custom agents handle regular coding; Gemini handles web search & text; zero-token native wake-up via agentctl wait.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "启动自动规划流水线：让 Codex 先出大纲并负责最难核心编程，反重力 Gemini/Kimi/Cursor 负责常规编程，Gemini 负责联网搜索与文档整理",
-    "打开 Agent Host 控制台查看自动规划流水线与 Codex / Gemini / Kimi / 自定义 Agent 健康状态",
-    "用默认自动规划模式在后台全自动完成一个调研加编程任务"
+    "启动自动规划流水线：让 Codex 负责大纲规划、深度研究与最难核心编程，反重力 Gemini/Kimi/Cursor 负责常规编程，Gemini 负责联网搜索与文档整理",
+    "打开 Agent Host 控制台查看右上角 Autopilot 开关、Agent 额度恢复倒计时与各 CLI 健康状态",
+    "用 Host Autopilot 模式在后台全自动完成一个深度研究加编程实现任务"
   ]
 }

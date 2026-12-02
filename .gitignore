@@ -3,6 +3,8 @@
 runs_roots.json
 custom_agents.json
 routing.json
+host_settings.json
+quota_state.json
 
 # Python caches and bytecode
 __pycache__/

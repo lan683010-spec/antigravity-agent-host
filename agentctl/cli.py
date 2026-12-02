@@ -4,16 +4,31 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
-from typing import Sequence
+from time import monotonic, sleep
+from typing import Callable, Sequence
 
 from agentctl.adapters import get_adapter, list_adapters
 from agentctl.adapters.custom import save_custom_adapter
-from agentctl.core.runner import AgentRunner
+from agentctl.core.quota import (
+    clear_quota_state,
+    format_countdown_zh,
+    load_host_settings,
+    load_quota_states,
+    save_host_settings,
+)
+from agentctl.core.runner import STATUS_ZH, AgentRunner, reply_summary_zh
 from agentctl.core.store import RunStore
-from agentctl.core.workflow import WorkflowEngine, format_workflow_summary_zh
-from agentctl.models import NormalizedEvent, RunRequest
+from agentctl.core.workflow import (
+    WORKFLOW_STATUS_ZH,
+    WorkflowEngine,
+    WorkflowState,
+    WorkflowStore,
+    format_workflow_summary_zh,
+)
+from agentctl.models import NormalizedEvent, RunRequest, TaskMeta
 
 
 def _ensure_utf8_stdio() -> None:
@@ -197,6 +212,100 @@ def _cmd_status(args: argparse.Namespace, store: RunStore) -> int:
     return 0
 
 
+def _wait_summary_zh(target: TaskMeta | WorkflowState) -> str:
+    status = target.status
+    if isinstance(target, WorkflowState):
+        title = target.title or target.goal[:60]
+        identity = f"工作流 {target.workflow_id}（{title}）"
+        label = WORKFLOW_STATUS_ZH.get(status, status)
+        step_details = [
+            f"{step.get('title') or step.get('id', '步骤')}：{step.get('error') or step.get('summary_zh')}"
+            for step in target.steps
+            if step.get("error") or step.get("summary_zh")
+        ]
+        if status == "awaiting_approval":
+            detail = target.plan_summary_zh or target.final_summary_zh
+        elif status == "awaiting_quota_decision" and target.quota_wait:
+            qw = target.quota_wait
+            rem = None
+            epoch = qw.get("resume_at_epoch")
+            if isinstance(epoch, (int, float)):
+                import time as _t
+                rem = max(0, int(epoch - _t.time()))
+            cd = format_countdown_zh(rem)
+            backups = " / ".join(qw.get("available_backups") or []) or "无"
+            detail = (
+                f"⚠️ Agent {qw.get('agent')} 额度已耗尽（预计恢复：{qw.get('resume_at') or '未提供'}，"
+                f"剩余 {cd}）。请决定：继续等待恢复后自动续跑，或切换备用 Agent（{backups}）。"
+            )
+        else:
+            detail = (target.error or "；".join(step_details) or target.final_summary_zh
+                      or target.plan_summary_zh)
+    else:
+        identity = f"任务 {target.task_id}（Agent {target.agent}）"
+        label = STATUS_ZH.get(status, status)
+        detail = target.error or target.result_summary_zh or reply_summary_zh(target.final_response)
+    summary = " ".join(detail.split()) if detail else "暂无结果摘要。"
+    if len(summary) > 500:
+        summary = summary[:500] + "…"
+    return f"{identity}：{label}（{status}）\n{summary}"
+
+
+def _cmd_wait(args: argparse.Namespace, store: RunStore) -> int:
+    target_id = args.target_id
+
+    def report_error(status: str, message: str, **details: str) -> int:
+        if args.json:
+            print(json.dumps({"target_id": target_id, "status": status, "error": message,
+                              **details}, ensure_ascii=False, indent=2))
+        else:
+            print(message, file=sys.stderr)
+        return 1
+
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        return report_error("invalid_argument", "--interval 必须为大于 0 的有限秒数。")
+    if not math.isfinite(args.timeout) or args.timeout < 0:
+        return report_error("invalid_argument", "--timeout 必须为大于或等于 0 的有限秒数。")
+
+    deadline = None if args.timeout == 0 else monotonic() + args.timeout
+    target_type = "workflow"
+    active_statuses = ("planning", "running", "waiting_for_quota")
+    load: Callable[[str], TaskMeta | WorkflowState] = WorkflowStore(store).load
+    try:
+        try:
+            target = load(target_id)
+        except FileNotFoundError:
+            if target_id.startswith("wf-"):
+                raise
+            target_type = "task"
+            active_statuses = ("pending", "running")
+            load = store.load_meta
+            target = load(target_id)
+
+        while target.status in active_statuses:
+            if deadline is not None:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return report_error(
+                        "wait_timeout",
+                        f"等待超时：{target_id} 在 {args.timeout:g} 秒内未结束（{target.status}），原任务继续运行。",
+                        target_type=target_type,
+                        target_status=target.status,
+                    )
+                sleep(min(args.interval, remaining))
+            else:
+                sleep(args.interval)
+            target = load(target_id)
+    except FileNotFoundError:
+        return report_error("not_found", f"找不到任务或工作流 ID：{target_id}。")
+
+    if args.json:
+        print(json.dumps(target.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_wait_summary_zh(target))
+    return 0 if target.status in ("completed", "awaiting_approval", "awaiting_quota_decision") else 1
+
+
 def _cmd_delete(args: argparse.Namespace, store: RunStore) -> int:
     deleted = [args.task_id] if store.delete_task(args.task_id) else []
     print(json.dumps({"deleted": deleted}, ensure_ascii=False) if args.json
@@ -254,6 +363,10 @@ def _cmd_autopilot(args: argparse.Namespace, store: RunStore) -> int:
     goal = _resolve_prompt(args.goal, args.goal_file)
     engine = WorkflowEngine(store)
     routing_overrides = {}
+    if getattr(args, "coding_hard_agent", None):
+        routing_overrides["coding_hard"] = args.coding_hard_agent
+    if getattr(args, "deep_research_agent", None):
+        routing_overrides["deep_research"] = args.deep_research_agent
     if args.coding_agent:
         routing_overrides["coding"] = args.coding_agent
         routing_overrides["testing"] = args.coding_agent
@@ -274,6 +387,7 @@ def _cmd_autopilot(args: argparse.Namespace, store: RunStore) -> int:
         max_parallel=args.max_parallel,
         max_retries=args.max_retries,
         routing_overrides=routing_overrides or None,
+        quota_policy=getattr(args, "quota_policy", None),
         wait_sec=args.wait,
     )
     if args.json:
@@ -292,7 +406,7 @@ def _cmd_workflow(args: argparse.Namespace, store: RunStore) -> int:
             print(json.dumps([w.to_dict() for w in wfs], ensure_ascii=False, indent=2))
         else:
             for w in wfs:
-                print(f"{w.workflow_id}  status={w.status:<18} steps={len(w.steps)}  title={w.title or ''}")
+                print(f"{w.workflow_id}  status={w.status:<24} steps={len(w.steps)}  title={w.title or ''}")
         return 0
 
     wf_id = args.workflow_id
@@ -302,6 +416,10 @@ def _cmd_workflow(args: argparse.Namespace, store: RunStore) -> int:
         wf = engine.approve_and_execute_async(wf_id, wait_sec=args.wait)
     elif action == "retry":
         wf = engine.retry_failed_async(wf_id, wait_sec=args.wait)
+    elif action == "wait-quota":
+        wf = engine.choose_quota_wait_async(wf_id, wait_sec=args.wait)
+    elif action == "switch-agent":
+        wf = engine.choose_quota_switch_async(wf_id, target_agent=args.agent, wait_sec=args.wait)
     elif action == "stop":
         wf = engine.stop_workflow(wf_id)
     elif action == "delete":
@@ -318,6 +436,44 @@ def _cmd_workflow(args: argparse.Namespace, store: RunStore) -> int:
         print(json.dumps(wf.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(format_workflow_summary_zh(wf))
+    return 0
+
+
+def _cmd_settings(args: argparse.Namespace) -> int:
+    if args.settings_action == "get":
+        cfg = load_host_settings()
+    else:
+        patch: dict[str, object] = {}
+        if args.autopilot is not None:
+            patch["autopilot_enabled"] = args.autopilot == "on"
+        if args.quota_policy is not None:
+            patch["quota_policy"] = args.quota_policy
+        if args.probe_interval is not None:
+            patch["probe_interval_sec"] = args.probe_interval
+        cfg = save_host_settings(patch)
+    if args.json:
+        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+    else:
+        ap = "开启" if cfg.get("autopilot_enabled", True) else "关闭"
+        print(f"Host Autopilot: {ap} | 额度为0策略: {cfg.get('quota_policy')} | 探测间隔: {cfg.get('probe_interval_sec')}s")
+    return 0
+
+
+def _cmd_quota(args: argparse.Namespace) -> int:
+    if args.quota_action == "clear":
+        clear_quota_state(args.agent)
+    states = load_quota_states()
+    if args.json:
+        print(json.dumps(states, ensure_ascii=False, indent=2))
+    else:
+        if not states:
+            print("当前没有额度耗尽记录，所有 Agent 状态正常。")
+        else:
+            for ag, info in states.items():
+                print(
+                    f"- {ag}: mode={info.get('mode')} resume_at={info.get('resume_at') or '-'} "
+                    f"countdown={info.get('countdown_zh')}"
+                )
     return 0
 
 
@@ -383,6 +539,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("task_id")
     p_st.add_argument("--json", action="store_true")
 
+    p_wait = sub.add_parser("wait", help="Wait silently for a task or workflow to finish")
+    p_wait.add_argument("target_id", help="Task or workflow ID")
+    p_wait.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds (default: 2.0)")
+    p_wait.add_argument(
+        "--timeout",
+        type=float,
+        default=1800,
+        help="Wait timeout in seconds (default: 1800; 0 = unlimited for quota wait)",
+    )
+    p_wait.add_argument("--json", action="store_true", help="Output the final record or wait error as JSON")
+
     p_delete = sub.add_parser("delete", help="Permanently delete a task")
     p_delete.add_argument("task_id")
     p_delete.add_argument("--json", action="store_true")
@@ -420,24 +587,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--max-parallel", type=int, default=2)
     p_auto.add_argument("--max-retries", type=int, default=1)
     p_auto.add_argument("--planner-agent", help="Override planner agent (default: codex)")
-    p_auto.add_argument("--coding-agent", help="Override coding agent (default: codex)")
+    p_auto.add_argument("--coding-hard-agent", help="Override hard coding agent (default: codex)")
+    p_auto.add_argument("--deep-research-agent", help="Override deep research agent (default: codex)")
+    p_auto.add_argument("--coding-agent", help="Override regular coding agent (default: auto)")
     p_auto.add_argument("--research-agent", help="Override web_search/text agent (default: gemini)")
+    p_auto.add_argument("--quota-policy", choices=["ask", "wait", "switch"], help="Quota=0 handling policy")
     p_auto.add_argument("--wait", type=float, default=2.0, help="Wait up to N seconds before returning")
     p_auto.add_argument("--json", action="store_true")
 
     p_wf = sub.add_parser("workflow", help="Manage autonomous workflows")
-    p_wf.add_argument("wf_action", choices=["list", "status", "approve", "retry", "stop", "delete"])
+    p_wf.add_argument(
+        "wf_action",
+        choices=["list", "status", "approve", "retry", "wait-quota", "switch-agent", "stop", "delete"],
+    )
     p_wf.add_argument("workflow_id", nargs="?", help="Target workflow ID")
+    p_wf.add_argument("--agent", help="Target backup agent for switch-agent")
     p_wf.add_argument("--limit", type=int, default=20)
     p_wf.add_argument("--wait", type=float, default=1.0)
     p_wf.add_argument("--json", action="store_true")
+
+    p_set = sub.add_parser("settings", help="Read or update Host Autopilot & quota settings")
+    p_set.add_argument("settings_action", choices=["get", "set"])
+    p_set.add_argument("--autopilot", choices=["on", "off"], help="Enable or disable Host Autopilot mode")
+    p_set.add_argument("--quota-policy", choices=["ask", "wait", "switch"], help="Default quota=0 policy")
+    p_set.add_argument("--probe-interval", type=int, help="Fallback probe interval in seconds when reset time is unknown")
+    p_set.add_argument("--json", action="store_true")
+
+    p_quota = sub.add_parser("quota", help="Inspect or clear recorded agent quota countdowns")
+    p_quota.add_argument("quota_action", choices=["status", "clear"])
+    p_quota.add_argument("--agent", help="Optional agent name to clear")
+    p_quota.add_argument("--json", action="store_true")
 
     p_wk = sub.add_parser("_worker", help=argparse.SUPPRESS)
     p_wk.add_argument("spec_file", type=Path)
 
     p_wfwk = sub.add_parser("_workflow_worker", help=argparse.SUPPRESS)
     p_wfwk.add_argument("workflow_id")
-    p_wfwk.add_argument("--mode", choices=["full", "execute"], default="full")
+    p_wfwk.add_argument("--mode", choices=["full", "execute", "quota_wait"], default="full")
 
     return parser
 
@@ -460,6 +646,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_list(args, store)
         if args.command == "status":
             return _cmd_status(args, store)
+        if args.command == "wait":
+            return _cmd_wait(args, store)
         if args.command == "delete":
             return _cmd_delete(args, store)
         if args.command == "clean":
@@ -476,6 +664,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_autopilot(args, store)
         if args.command == "workflow":
             return _cmd_workflow(args, store)
+        if args.command == "settings":
+            return _cmd_settings(args)
+        if args.command == "quota":
+            return _cmd_quota(args)
         if args.command == "_worker":
             runner.run_worker_spec(args.spec_file)
             return 0

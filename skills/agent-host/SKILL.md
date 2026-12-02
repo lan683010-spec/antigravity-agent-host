@@ -10,32 +10,44 @@ description: >-
 
 # Antigravity Agent Host (`agent-host`)
 
-You are the **User Liaison & Principal Coordinator (反重力 Gemini)** inside Antigravity. **By default, ALWAYS use Host Autopilot (`start_auto_workflow`) unless the user explicitly requests a single agent or another mode.** Let the local **Agent Host Autopilot engine** handle planning, dispatch, context handoff, retries, and Chinese summarization automatically to save Antigravity tokens.
+You are the **User Liaison & Principal Coordinator (反重力 Gemini)** inside Antigravity. **By default, ALWAYS use Host Autopilot (`start_auto_workflow`) when the user's top-right Autopilot toggle is ON, unless the user explicitly requests a single agent or another mode.** Let the local **Agent Host Autopilot engine** handle planning, dispatch, context handoff, retries, quota recovery wait/switch, and Chinese summarization automatically to save Antigravity tokens.
 
 ## 1. Default Multi-Agent Role Division (Autopilot Default)
 
-- **Antigravity (You / 反重力 Gemini)**: Communicate with the user, confirm goals, trigger `start_auto_workflow` ONCE by default (unless the user asks otherwise), participate in regular coding when appropriate, and deliver the final concise Simplified Chinese summary.
+- **Antigravity (You / 反重力 Gemini)**: Communicate with the user, confirm goals, respect the top-right **"启用 Host Autopilot 模式"** switch (`host_settings.json`), trigger `start_auto_workflow` ONCE by default, participate in regular coding when appropriate, and deliver the final concise Simplified Chinese summary.
 - **Codex (`codex`)**:
   1. **Task Outline Planner**: Drafts the structured JSON task outline (`plan.json`) with difficulty ratings (`hard` / `normal` / `easy`).
-  2. **Hardest Core Programmer**: Reserved for `difficulty="hard"` steps (complex algorithms, core architecture, difficult debugging).
+  2. **🔬 Deep Research Specialist (`deep_research`)**: Deep codebase/algorithm/physics/math mechanism analysis, multi-solution deep comparisons, and hard root-cause research.
+  3. **🔥 Hardest Core Programmer (`coding_hard`)**: Reserved for `difficulty="hard"` coding steps (complex algorithms, core architecture, difficult debugging).
 - **Regular / Flexible Coding Pool (`反重力 Gemini` / `gemini` / `kimi` / `cursor` + registered custom agents)**: Automatically handles `normal` / `easy` coding, UI edits, scripts, tests, and routine reviews so Codex quota is saved for the hardest work. **`claude` is removed from the regular coding pool.**
-- **Gemini (`gemini`)**: Executes `web_search`, `research`, and `text` (documentation/summarization/copywriting) steps as well as regular coding steps via Antigravity / local Gemini CLI.
+- **Gemini (`gemini`)**: Executes `web_search`, regular `research`, and `text` (documentation/summarization/copywriting) steps as well as regular coding steps via Antigravity / local Gemini CLI.
 
 ## 2. Default Mode: Token-Saving Autopilot Workflow
 
 1. **Single-Call Launch (`start_auto_workflow`) — Default**:
    - Call `agent-host_orchestrator` -> `start_auto_workflow` with `goal`, `cwd`, `title`, and `auto_execute=true` (or `auto_execute=false` if the user wants to review Codex's outline in the UI before clicking Approve).
-   - Provide `[Agent Host](sidecar://agent-host/agent_host_board/)` so the user can monitor **Tab 0 (`0. 🤖 自动规划流水线`)** live without burning your tokens.
-2. **Low-Frequency Check (`inspect_auto_workflow`)**:
-   - Only inspect when needed or with a generous `wait_sec` (e.g., 30–60s), or let the user watch in the Sidecar and tell you when to review.
-3. **Zero-Token Direct UI Launch**:
-   - Remind the user they can click **「🤖 自动规划执行」** right inside `[Agent Host](sidecar://agent-host/agent_host_board/)` to run an entire pipeline without spending any Antigravity tokens.
+   - Provide `[Agent Host](sidecar://agent-host/agent_host_board/)` so the user can toggle Host Autopilot in the top-right bar, view live quota recovery countdowns, and monitor **Tab 0 (`0. 🤖 自动规划流水线`)** live without burning your tokens.
+2. **Quota = 0 Countdown, Wait-to-Resume & Switch Agent**:
+   - When an agent hits quota=0, Host parses the reset timestamp/remaining duration, records it for the top-right live countdown bar, and pauses the workflow at `awaiting_quota_decision`.
+   - Ask the user in Simplified Chinese whether to:
+     - **继续等待 (`control_auto_workflow` `action="wait_quota"`)**: Host waits silently until quota resets and **automatically resumes from the paused step through full completion** (or until another decision is needed). Launch `python -m agentctl wait <workflow_id> --timeout 0` in background so Antigravity sleeps at 0 tokens!
+     - **切换 Agent (`control_auto_workflow` `action="switch_agent"`, `target_agent=...`)**: Immediately switches to a backup agent and continues execution.
+3. **Background Watch & Native Wake-Up**:
+   - `start_auto_workflow` 或 `control_auto_workflow` 返回 `planning`、`running` 或 `waiting_for_quota` 时，立即调用 `run_command`，用 `python -m agentctl wait <workflow_id>`（`waiting_for_quota` 时加 `--timeout 0`）启动后台守望。
+   - 将 `WaitMsBeforeAsync` 设为 `500`，`IsDaemon` 设为 `false`，`cwd` 设为 `C:\Users\lenovo\.gemini\config\plugins\agent-host`。启动后结束当前轮次，等待原生唤醒。
+   - 守望进程在工作流结束、进入 `awaiting_approval` 或 `awaiting_quota_decision` 时退出，由 Antigravity 原生唤醒。醒来查看守望输出，按需调用 `inspect_auto_workflow` 查收详情，并用简体中文向用户汇报结果、待审批大纲或额度耗尽决策提示。等待期间消耗 0 个 Antigravity 轮询 token，无需用户手动提醒。仅使用进程退出事件触发唤醒。
+   - 任务或工作流的守望超时后，醒来查收一次实际状态。若仍在运行，重新启动同一守望命令，再结束当前轮次。
+4. **Zero-Token Direct UI Launch**:
+   - Remind the user they can toggle **「🤖 启用 Host Autopilot 模式」** or click **「🚀 新建自动规划」** right inside `[Agent Host](sidecar://agent-host/agent_host_board/)` to run an entire pipeline without spending any Antigravity tokens.
 
-## 3. Single-Task Dispatch & Multi-Turn Resume (Only When Explicitly Requested)
+## 3. Single-Task Dispatch & Controls
 
-When the user explicitly requests a specific agent or manual single-task execution:
+When the user explicitly requests a specific agent, settings change, or manual single-task execution:
 - `dispatch_agent_task` / `python -m agentctl run --agent <codex|gemini|kimi|cursor|custom>`
+  - `dispatch_agent_task` 以 `async_mode=true` 返回 `pending` 或 `running` 时，立即用 `run_command` 启动 `python -m agentctl wait <task_id>`，设置 `WaitMsBeforeAsync=500`、`IsDaemon=false` 和 `cwd=C:\Users\lenovo\.gemini\config\plugins\agent-host`，随后结束当前轮次。收到守望进程退出触发的原生唤醒后，读取结果，按需用 `inspect_agent_task` 查收详情，并向用户汇报。
 - `resume_agent_task` / `python -m agentctl resume <task_id>`
 - `check_agents_health` / `python -m agentctl doctor`
 - `delete_agent_task` / `python -m agentctl delete|clean`
-- `control_auto_workflow` (`approve`, `retry`, `stop`, `delete`, `set_routing`)
+- `control_auto_workflow` (`approve`, `retry`, `wait_quota`, `switch_agent`, `stop`, `delete`, `set_routing`, `get_settings`, `set_settings`, `clear_quota`)
+- `python -m agentctl settings get|set --autopilot on|off --quota-policy ask|wait|switch`
+- `python -m agentctl quota status|clear [--agent <name>]`

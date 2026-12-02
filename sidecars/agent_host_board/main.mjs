@@ -195,6 +195,7 @@ function listAllWorkflows(limit = 20) {
 function readRoleRouting() {
   const defaults = {
     planner: 'codex',
+    deep_research: 'codex',
     coding_hard: 'codex',
     coding: 'auto',
     testing: 'auto',
@@ -211,6 +212,58 @@ function readRoleRouting() {
     } catch {}
   }
   return defaults;
+}
+
+function readHostSettings() {
+  const defaults = {
+    autopilot_enabled: true,
+    quota_policy: 'ask',
+    probe_interval_sec: 300,
+  };
+  const cfgPath = join(PLUGIN_ROOT, 'host_settings.json');
+  if (existsSync(cfgPath)) {
+    try {
+      const data = JSON.parse(readFileSync(cfgPath, 'utf-8'));
+      if (data && typeof data === 'object') {
+        return {
+          autopilot_enabled:
+            typeof data.autopilot_enabled === 'boolean' ? data.autopilot_enabled : true,
+          quota_policy: ['ask', 'wait', 'switch'].includes(data.quota_policy)
+            ? data.quota_policy
+            : 'ask',
+          probe_interval_sec: Math.max(30, Number(data.probe_interval_sec || 300)),
+        };
+      }
+    } catch {}
+  }
+  return defaults;
+}
+
+function readQuotaStates() {
+  const cfgPath = join(PLUGIN_ROOT, 'quota_state.json');
+  if (!existsSync(cfgPath)) return {};
+  try {
+    const raw = JSON.parse(readFileSync(cfgPath, 'utf-8'));
+    if (!raw || typeof raw !== 'object') return {};
+    const nowSec = Date.now() / 1000;
+    const out = {};
+    for (const [agent, entry] of Object.entries(raw)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const item = { ...entry };
+      if (typeof item.resume_at_epoch === 'number') {
+        const rem = Math.max(0, Math.floor(item.resume_at_epoch - nowSec));
+        item.remaining_sec = rem;
+        item.expired = rem === 0;
+      } else {
+        item.remaining_sec = null;
+        item.expired = false;
+      }
+      out[agent] = item;
+    }
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 function findGeminiDesktopExe() {
@@ -244,10 +297,36 @@ app.api('/api/state', async (data) => {
     tasks,
     workflows,
     routing: readRoleRouting(),
+    hostSettings: readHostSettings(),
+    quotaStates: readQuotaStates(),
     geminiDesktopAvailable: Boolean(findGeminiDesktopExe()),
     health,
   };
 }, 'GET');
+
+app.api('/api/settings', async (data) => {
+  const args = ['settings', 'set', '--json'];
+  if (typeof data.autopilot_enabled === 'boolean') {
+    args.push('--autopilot', data.autopilot_enabled ? 'on' : 'off');
+  }
+  if (data.quota_policy && ['ask', 'wait', 'switch'].includes(String(data.quota_policy))) {
+    args.push('--quota-policy', String(data.quota_policy));
+  }
+  if (data.probe_interval_sec) {
+    args.push('--probe-interval', String(Number(data.probe_interval_sec)));
+  }
+  const hostSettings = await runAgentctl(args);
+  return { hostSettings, quotaStates: readQuotaStates() };
+}, 'POST');
+
+app.api('/api/quota-clear', async (data) => {
+  const args = ['quota', 'clear', '--json'];
+  if (data.agent && typeof data.agent === 'string') {
+    args.push('--agent', data.agent.trim());
+  }
+  const quotaStates = await runAgentctl(args);
+  return { quotaStates };
+}, 'POST');
 
 app.api('/api/autopilot', async (data) => {
   const goal = String(data.goal || '').trim();
@@ -275,21 +354,43 @@ app.api('/api/autopilot', async (data) => {
   ];
   if (title) args.push('--title', title);
   if (planOnly) args.push('--plan-only');
+  if (data.codingHardAgent) args.push('--coding-hard-agent', String(data.codingHardAgent));
+  if (data.deepResearchAgent) args.push('--deep-research-agent', String(data.deepResearchAgent));
   if (data.codingAgent) args.push('--coding-agent', String(data.codingAgent));
   if (data.researchAgent) args.push('--research-agent', String(data.researchAgent));
+  if (data.quotaPolicy) args.push('--quota-policy', String(data.quotaPolicy));
   return await runAgentctl(args);
 }, 'POST');
 
 app.api('/api/workflow-action', async (data) => {
-  const action = String(data.action || '').trim();
+  const rawAction = String(data.action || '').trim();
+  const actionMap = {
+    approve: 'approve',
+    retry: 'retry',
+    stop: 'stop',
+    delete: 'delete',
+    wait_quota: 'wait-quota',
+    'wait-quota': 'wait-quota',
+    switch_agent: 'switch-agent',
+    'switch-agent': 'switch-agent',
+  };
+  const action = actionMap[rawAction];
   const workflowId = String(data.workflowId || '').trim();
-  if (!['approve', 'retry', 'stop', 'delete'].includes(action) || !workflowId) {
+  if (!action || !workflowId) {
     throw new Error('无效的工作流操作或 workflowId');
   }
   const args = ['workflow', action, workflowId, '--wait', '1.0', '--json'];
+  if (action === 'switch-agent' && data.targetAgent) {
+    args.push('--agent', String(data.targetAgent).trim());
+  }
   if (existsSync(DEFAULT_WS_RUNS)) args.unshift('--runs-dir', DEFAULT_WS_RUNS);
   const result = await runAgentctl(args);
-  return { result, workflows: listAllWorkflows(20) };
+  return {
+    result,
+    workflows: listAllWorkflows(20),
+    hostSettings: readHostSettings(),
+    quotaStates: readQuotaStates(),
+  };
 }, 'POST');
 
 app.api('/api/open-gemini-desktop', async () => {

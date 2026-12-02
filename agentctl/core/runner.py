@@ -15,6 +15,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agentctl.adapters import get_adapter
+from agentctl.core.quota import (
+    clear_quota_state,
+    format_countdown_zh,
+    is_quota_error,
+    parse_quota_reset_info,
+    record_quota_exhausted,
+)
 from agentctl.core.store import RunStore, generate_task_id
 from agentctl.core.worktree import capture_git_diff, create_worktree
 from agentctl.models import (
@@ -693,7 +700,21 @@ class AgentRunner:
         meta.usage = usage
         meta.updated_at = finished_at
         meta.turns.append(turn.__dict__)
-        meta.result_summary_zh = result_summary_zh(
-            meta.to_dict(), self.store.read_events(task_id, limit=0), diff_text)
+        if status == "completed":
+            clear_quota_state(meta.agent)
+        elif status == "failed" and is_quota_error(error_msg):
+            record_quota_exhausted(meta.agent, error_msg, task_id=task_id, mode="awaiting_decision")
+        summary_text = result_summary_zh(
+            meta.to_dict(), self.store.read_events(task_id, limit=0), diff_text
+        )
+        if status == "failed" and is_quota_error(error_msg):
+            qinfo = parse_quota_reset_info(error_msg)
+            reset_hint = (
+                f"预计恢复时间：{qinfo['resume_at']}（剩余 {format_countdown_zh(qinfo['remaining_sec'])}）"
+                if qinfo["has_exact_time"]
+                else "CLI 未返回精确恢复时间，可选择定时检测等待或立即切换其他 Agent"
+            )
+            summary_text += f"\n⚠️ 额度为 0 提示：{meta.agent} 额度已耗尽。{reset_hint}。"
+        meta.result_summary_zh = summary_text
         self.store.save_meta(meta)
         return meta

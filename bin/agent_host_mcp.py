@@ -22,6 +22,12 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from agentctl.adapters import get_adapter, list_adapters  # noqa: E402
 from agentctl.adapters.custom import save_custom_adapter  # noqa: E402
+from agentctl.core.quota import (  # noqa: E402
+    clear_quota_state,
+    load_host_settings,
+    load_quota_states,
+    save_host_settings,
+)
 from agentctl.core.runner import AgentRunner, command_summary_zh, result_summary_zh  # noqa: E402
 from agentctl.core.store import RunStore, register_runs_root  # noqa: E402
 from agentctl.core.workflow import (  # noqa: E402
@@ -116,6 +122,8 @@ def _build_snapshot(
         "tasks": tasks,
         "workflows": workflows,
         "routing": load_role_routing(),
+        "hostSettings": load_host_settings(),
+        "quotaStates": load_quota_states(),
         "geminiDesktopAvailable": _find_gemini_desktop_exe() is not None,
         "health": health,
     }
@@ -369,8 +377,8 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "start_auto_workflow",
-        "title": "Start Autonomous Multi-Agent Workflow (Default Mode: Codex Plan -> Hard=Codex, Normal=Antigravity Gemini/Kimi/Cursor, Web/Text=Gemini)",
-        "description": "Default token-saving Host autopilot (use by default unless user requests otherwise): ONE call lets Codex plan a structured task outline with difficulty tiers, then Host autonomously routes only the hardest core coding to Codex, regular coding flexibly to Antigravity Gemini / Kimi / Cursor (and registered custom agents, without Claude), and web-search/text/research to Gemini.",
+        "title": "Start Autonomous Multi-Agent Workflow (Codex Plan + Deep Research + Hard Coding -> Flexible Regular Pool -> Gemini Web/Text)",
+        "description": "Default token-saving Host autopilot (respects the top-right '启用 Host Autopilot 模式' toggle): ONE call lets Codex plan a structured task outline with difficulty tiers, then Host autonomously routes Codex to deep research (deep_research) and the hardest core coding (coding_hard), regular coding flexibly to Antigravity Gemini / Kimi / Cursor / custom agents (without Claude), and web-search/text/regular research to Gemini. Pauses with reset countdown & Wait-vs-Switch prompt whenever an agent hits quota=0.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -407,6 +415,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Agent reserved for hardest core coding steps (default: codex).",
                 },
+                "deep_research_agent": {
+                    "type": "string",
+                    "description": "Agent reserved for deep research steps (default: codex).",
+                },
                 "coding_agent": {
                     "type": "string",
                     "description": "Agent for normal/easy coding steps ('auto' for flexible Antigravity Gemini / kimi / cursor / custom agents, or explicit agent name).",
@@ -414,6 +426,15 @@ TOOLS: list[dict[str, Any]] = [
                 "research_agent": {
                     "type": "string",
                     "description": "Override for web_search/research/text agent (default: gemini).",
+                },
+                "quota_policy": {
+                    "type": "string",
+                    "enum": ["ask", "wait", "switch"],
+                    "description": "How to handle quota=0: 'ask' (default, prompt Wait vs Switch with countdown), 'wait' (auto wait for recovery & resume), or 'switch' (auto switch to backup).",
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "If true, bypasses the top-right Autopilot toggle when the user explicitly requested starting an Autopilot workflow.",
                 },
             },
             "required": ["goal"],
@@ -430,7 +451,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "inspect_auto_workflow",
         "title": "Inspect Autonomous Workflow Status & Chinese Report",
-        "description": "Fetch live progress, Codex task outline, step assignments, and final Simplified Chinese report of an autonomous workflow.",
+        "description": "Fetch live progress, Codex task outline, step assignments, quota countdown, and final Simplified Chinese report of an autonomous workflow.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -448,26 +469,54 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "control_auto_workflow",
-        "title": "Control Autonomous Workflow or Role Routing",
-        "description": "Approve a planned outline ('approve'), retry failed steps ('retry'), stop ('stop'), delete ('delete'), or update default role routing ('set_routing').",
+        "title": "Control Autonomous Workflow, Quota Wait/Switch, or Host Settings",
+        "description": "Approve ('approve'), retry ('retry'), wait for quota recovery & auto-resume ('wait_quota'), switch exhausted agent ('switch_agent'), stop ('stop'), delete ('delete'), update routing ('set_routing'), read/update top-right Host Autopilot toggle & quota policy ('get_settings'/'set_settings'), or clear quota badge ('clear_quota').",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["approve", "retry", "stop", "delete", "set_routing"],
+                    "enum": [
+                        "approve",
+                        "retry",
+                        "wait_quota",
+                        "switch_agent",
+                        "stop",
+                        "delete",
+                        "set_routing",
+                        "get_settings",
+                        "set_settings",
+                        "clear_quota",
+                    ],
                 },
                 "workflow_id": {
                     "type": "string",
-                    "description": "Target workflow ID (required for approve/retry/stop/delete).",
+                    "description": "Target workflow ID (required for approve/retry/wait_quota/switch_agent/stop/delete).",
+                },
+                "target_agent": {
+                    "type": "string",
+                    "description": "Optional backup agent name when action='switch_agent' (e.g. 'gemini', 'kimi', 'cursor').",
+                },
+                "autopilot_enabled": {
+                    "type": "boolean",
+                    "description": "Enable/disable Host Autopilot mode when action='set_settings'.",
+                },
+                "quota_policy": {
+                    "type": "string",
+                    "enum": ["ask", "wait", "switch"],
+                    "description": "Default quota=0 policy when action='set_settings'.",
+                },
+                "agent": {
+                    "type": "string",
+                    "description": "Optional agent name to clear when action='clear_quota'.",
                 },
                 "routing": {
                     "type": "object",
-                    "description": "Optional role mapping for set_routing, e.g. {\"planner\":\"codex\",\"coding\":\"codex\",\"web_search\":\"gemini\",\"text\":\"gemini\"}.",
+                    "description": "Optional role mapping for set_routing, e.g. {\"planner\":\"codex\",\"deep_research\":\"codex\",\"coding_hard\":\"codex\",\"coding\":\"auto\",\"web_search\":\"gemini\"}.",
                 },
                 "wait_sec": {
                     "type": "number",
-                    "description": "Optional wait seconds after approve/retry (default: 2).",
+                    "description": "Optional wait seconds after approve/retry/wait_quota/switch_agent (default: 2).",
                 },
             },
             "required": ["action"],
@@ -540,6 +589,8 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
 
         snap = _build_snapshot(store, selected_task_id=meta.task_id, include_health=False)
         text = _format_task_summary(meta.to_dict(), snap["events"], snap["diff"])
+        if meta.status in ("pending", "running"):
+            text += f"\n- **自动唤醒守望命令**：`python -m agentctl wait {meta.task_id}`（由 Antigravity 挂入后台任务，完成后自动唤醒查收）"
         return {
             "content": [{"type": "text", "text": text}],
             "structuredContent": snap,
@@ -636,6 +687,23 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
         }
 
     if name == "start_auto_workflow":
+        host_cfg = load_host_settings()
+        if not host_cfg.get("autopilot_enabled", True) and not bool(args.get("force", False)):
+            snap = _build_snapshot(store)
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "⏸️ **Host Autopilot 模式当前处于关闭状态**（右上角开关为关闭）。\n"
+                            "如需使用自动规划流水线，请点击面板右上角的「启用 Host Autopilot 模式」开关，或在指令中明确要求开启；"
+                            "否则将由主控直接执行或按单任务方式调度。"
+                        ),
+                    }
+                ],
+                "structuredContent": {**snap, "autopilotDisabled": True},
+            }
+
         cwd = str(args.get("cwd") or r"G:\antigravity workspace")
         cwd_path = Path(cwd).expanduser().resolve()
         ws_runs = cwd_path / ".agent-runs"
@@ -646,6 +714,8 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
         routing_overrides: dict[str, str] = {}
         if args.get("coding_hard_agent"):
             routing_overrides["coding_hard"] = str(args["coding_hard_agent"])
+        if args.get("deep_research_agent"):
+            routing_overrides["deep_research"] = str(args["deep_research_agent"])
         if args.get("coding_agent"):
             ca = str(args["coding_agent"])
             routing_overrides["coding"] = ca
@@ -665,12 +735,18 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
             default_sandbox=str(args.get("sandbox") or "workspace-write"),
             max_parallel=int(args.get("max_parallel") or 2),
             routing_overrides=routing_overrides or None,
+            quota_policy=args.get("quota_policy"),
             wait_sec=float(args.get("wait_sec", 8.0)),
         )
         snap = _build_snapshot(ws_store)
         snap["selectedWorkflow"] = wf.to_dict()
+        text = format_workflow_summary_zh(wf)
+        if wf.status in ("planning", "running"):
+            text += f"\n- **自动唤醒守望命令**：`python -m agentctl wait {wf.workflow_id}`（由 Antigravity 挂入后台任务，完成后或遇到额度决策时自动唤醒）"
+        elif wf.status == "waiting_for_quota":
+            text += f"\n- **额度恢复守望命令**：`python -m agentctl wait {wf.workflow_id} --timeout 0`（后台 0 token 守望直至恢复并完成任务）"
         return {
-            "content": [{"type": "text", "text": format_workflow_summary_zh(wf)}],
+            "content": [{"type": "text", "text": text}],
             "structuredContent": snap,
         }
 
@@ -696,6 +772,51 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
     if name == "control_auto_workflow":
         action = str(args["action"])
         engine = WorkflowEngine(store)
+        if action == "get_settings":
+            snap = _build_snapshot(store)
+            cfg = snap["hostSettings"]
+            qstates = snap["quotaStates"]
+            ap_str = "已开启" if cfg.get("autopilot_enabled", True) else "已关闭"
+            q_txt = (
+                "；".join(f"{ag}({info.get('countdown_zh')})" for ag, info in qstates.items())
+                if qstates
+                else "无额度耗尽记录"
+            )
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"Host Autopilot 模式：{ap_str} | 额度为 0 策略：{cfg.get('quota_policy')} | 额度恢复监控：{q_txt}",
+                    }
+                ],
+                "structuredContent": snap,
+            }
+        if action == "set_settings":
+            patch: dict[str, Any] = {}
+            if "autopilot_enabled" in args and args["autopilot_enabled"] is not None:
+                patch["autopilot_enabled"] = bool(args["autopilot_enabled"])
+            if args.get("quota_policy"):
+                patch["quota_policy"] = str(args["quota_policy"])
+            updated_cfg = save_host_settings(patch)
+            snap = _build_snapshot(store)
+            ap_str = "已开启" if updated_cfg.get("autopilot_enabled", True) else "已关闭"
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"已更新 Host 设置：Autopilot={ap_str}，额度为 0 默认策略={updated_cfg.get('quota_policy')}。",
+                    }
+                ],
+                "structuredContent": snap,
+            }
+        if action == "clear_quota":
+            clear_quota_state(args.get("agent"))
+            snap = _build_snapshot(store)
+            target_ag = args.get("agent") or "全部 Agent"
+            return {
+                "content": [{"type": "text", "text": f"已清除 {target_ag} 的额度耗尽倒计时记录。"}],
+                "structuredContent": snap,
+            }
         if action == "set_routing":
             updated = save_role_routing(dict(args.get("routing") or {}))
             snap = _build_snapshot(store)
@@ -710,9 +831,27 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
         if action == "approve":
             wf = engine.approve_and_execute_async(wf_id, wait_sec=wait_sec)
             msg = format_workflow_summary_zh(wf)
+            if wf.status in ("planning", "running"):
+                msg += f"\n- **自动唤醒守望命令**：`python -m agentctl wait {wf.workflow_id}`"
         elif action == "retry":
             wf = engine.retry_failed_async(wf_id, wait_sec=wait_sec)
             msg = format_workflow_summary_zh(wf)
+            if wf.status in ("planning", "running"):
+                msg += f"\n- **自动唤醒守望命令**：`python -m agentctl wait {wf.workflow_id}`"
+        elif action == "wait_quota":
+            wf = engine.choose_quota_wait_async(wf_id, wait_sec=wait_sec)
+            msg = format_workflow_summary_zh(wf)
+            if wf.status in ("waiting_for_quota", "planning", "running"):
+                msg += f"\n- **额度恢复守望命令**：`python -m agentctl wait {wf.workflow_id} --timeout 0`（后台 0 token 守望，恢复后自动续跑至任务完成或需要决策）"
+        elif action == "switch_agent":
+            wf = engine.choose_quota_switch_async(
+                wf_id,
+                target_agent=args.get("target_agent"),
+                wait_sec=wait_sec,
+            )
+            msg = format_workflow_summary_zh(wf)
+            if wf.status in ("planning", "running"):
+                msg += f"\n- **自动唤醒守望命令**：`python -m agentctl wait {wf.workflow_id}`"
         elif action == "stop":
             wf = engine.stop_workflow(wf_id)
             msg = format_workflow_summary_zh(wf)
@@ -818,7 +957,7 @@ def main() -> int:
                         },
                         "serverInfo": {
                             "name": "agent-host-orchestrator",
-                            "version": "1.0.0",
+                            "version": "1.4.0",
                         },
                     },
                 )

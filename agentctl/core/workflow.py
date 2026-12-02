@@ -30,6 +30,15 @@ from typing import Any
 
 from agentctl.adapters import get_adapter
 from agentctl.adapters.custom import load_custom_adapters
+from agentctl.core.quota import (
+    clear_quota_state,
+    format_countdown_zh,
+    is_quota_error,
+    load_host_settings,
+    parse_quota_reset_info,
+    record_quota_exhausted,
+    update_quota_mode,
+)
 from agentctl.core.runner import AgentRunner, kill_process_tree, reply_summary_zh
 from agentctl.core.store import RunStore, get_known_runs_roots, global_plugin_dir
 from agentctl.models import RunRequest, utc_now_iso
@@ -38,6 +47,7 @@ WORKFLOWS_DIR_NAME = "_workflows"
 
 DEFAULT_ROLE_ROUTING: dict[str, str] = {
     "planner": "codex",
+    "deep_research": "codex",
     "coding_hard": "codex",
     "coding": "auto",
     "testing": "auto",
@@ -67,6 +77,7 @@ def _custom_coding_agents() -> list[str]:
         return []
 
 CATEGORY_ZH: dict[str, str] = {
+    "deep_research": "🔬 深度研究",
     "web_search": "🌐 网页搜索",
     "research": "🔎 资料调研",
     "text": "📝 文本/文档撰写",
@@ -79,6 +90,8 @@ WORKFLOW_STATUS_ZH: dict[str, str] = {
     "pending": "等待规划",
     "planning": "Codex 正在规划任务大纲",
     "awaiting_approval": "大纲已生成，等待人工批准",
+    "awaiting_quota_decision": "⚠️ Agent 额度已耗尽，等待选择「继续等待」或「切换 Agent」",
+    "waiting_for_quota": "⏳ 等待额度恢复中（恢复后自动继续执行）",
     "running": "Host 正在全自动执行各子任务",
     "completed": "全流程已自动完成",
     "failed": "部分步骤执行失败",
@@ -112,6 +125,7 @@ PLAN_OUTPUT_SCHEMA: dict[str, Any] = {
                     "category": {
                         "type": "string",
                         "enum": [
+                            "deep_research",
                             "web_search",
                             "research",
                             "text",
@@ -123,7 +137,7 @@ PLAN_OUTPUT_SCHEMA: dict[str, Any] = {
                     "difficulty": {
                         "type": "string",
                         "enum": ["hard", "normal", "easy"],
-                        "description": "任务难度评级：仅最难的核心算法/复杂架构/疑难底层Bug标为 hard，普通编程/UI/测试/脚本标为 normal 或 easy。",
+                        "description": "任务难度评级：深度研究、最难核心算法/复杂架构/疑难底层Bug标为 hard，普通编程/UI/测试/脚本/常规检索标为 normal 或 easy。",
                     },
                     "agent": {
                         "type": "string",
@@ -254,6 +268,8 @@ class WorkflowState:
     duration_ms: int | None = None
     final_summary_zh: str | None = None
     error: str | None = None
+    quota_policy: str = "ask"  # "ask" | "wait" | "switch"
+    quota_wait: dict[str, Any] | None = None
     logs: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -277,15 +293,16 @@ class WorkflowStore:
         base.mkdir(parents=True, exist_ok=True)
         return base
 
-    def resolve_workflow_dir(self, workflow_id: str) -> Path:
-        local = self.workflows_root() / workflow_id
+    def resolve_workflow_dir(self, workflow_id: str, *, create: bool = True) -> Path:
+        local = self.run_store.root / WORKFLOWS_DIR_NAME / workflow_id
         if (local / "workflow.json").is_file():
             return local
         for root in get_known_runs_roots(self.run_store.root):
             candidate = root / WORKFLOWS_DIR_NAME / workflow_id
             if (candidate / "workflow.json").is_file():
                 return candidate
-        local.mkdir(parents=True, exist_ok=True)
+        if create:
+            local.mkdir(parents=True, exist_ok=True)
         return local
 
     def save(self, wf: WorkflowState) -> None:
@@ -302,7 +319,7 @@ class WorkflowStore:
             os.replace(tmp, path)
 
     def load(self, workflow_id: str) -> WorkflowState:
-        wdir = self.resolve_workflow_dir(workflow_id)
+        wdir = self.resolve_workflow_dir(workflow_id, create=False)
         path = wdir / "workflow.json"
         if not path.is_file():
             raise FileNotFoundError(f"Workflow '{workflow_id}' not found.")
@@ -383,14 +400,28 @@ def _check_agent_ready(agent_name: str, cache: dict[str, bool]) -> bool:
     return ok
 
 
-_QUOTA_ERROR_RE = re.compile(
-    r"usage limit|rate.?limit|quota|resource_exhausted|\b429\b|credits|billing",
-    re.IGNORECASE,
-)
-
-
 def _is_quota_error(err: str | None) -> bool:
-    return bool(err and _QUOTA_ERROR_RE.search(err))
+    return is_quota_error(err)
+
+
+def _list_available_backups(
+    current_agent: str,
+    category: str,
+    tried: set[str],
+    health_cache: dict[str, bool],
+) -> list[str]:
+    customs = _custom_coding_agents()
+    pool = (
+        ["gemini", "kimi", *customs, "codex", "cursor"]
+        if category in ("web_search", "research", "text")
+        else ["codex", "gemini", "kimi", "cursor", *customs]
+    )
+    out: list[str] = []
+    for candidate in pool:
+        if candidate != current_agent and candidate not in tried and _check_agent_ready(candidate, health_cache):
+            if candidate not in out:
+                out.append(candidate)
+    return out
 
 
 def _pick_failover_agent(
@@ -399,16 +430,8 @@ def _pick_failover_agent(
     tried: set[str],
     health_cache: dict[str, bool],
 ) -> str | None:
-    customs = _custom_coding_agents()
-    pool = (
-        ["gemini", "kimi", *customs, "codex", "cursor"]
-        if category in ("web_search", "research", "text")
-        else ["codex", "gemini", "kimi", "cursor", *customs]
-    )
-    for candidate in pool:
-        if candidate != current_agent and candidate not in tried and _check_agent_ready(candidate, health_cache):
-            return candidate
-    return None
+    backups = _list_available_backups(current_agent, category, tried, health_cache)
+    return backups[0] if backups else None
 
 
 def _resolve_step_agent(
@@ -419,7 +442,8 @@ def _resolve_step_agent(
     health_cache: dict[str, bool],
 ) -> tuple[str, str | None]:
     """Flexible tiered role routing:
-    - web_search / research / text -> gemini (fallback kimi/custom/codex)
+    - deep_research (or hard research) -> codex
+    - web_search / normal research / text -> gemini (fallback kimi/custom/codex)
     - coding/testing/review with difficulty=='hard' -> codex (hardest core work only!)
     - coding/testing/review with difficulty=='normal'|'easy' -> flexible pool
       (Antigravity/Gemini CLI, kimi, cursor, plus registered custom agents; claude excluded)
@@ -434,7 +458,20 @@ def _resolve_step_agent(
     if sug == "mock" or routing.get(cat) == "mock":
         return "mock", None
 
-    # 1. Web Search / Research / Text -> Gemini
+    # 1. Deep Research (explicit `deep_research` or hard `research`) -> Codex
+    if cat == "deep_research" or (cat == "research" and diff == "hard"):
+        dr_agent = routing.get("deep_research") or "codex"
+        if dr_agent == "auto":
+            dr_agent = "codex"
+        if _check_agent_ready(dr_agent, health_cache):
+            note = f"🔬 深度研究任务：按分工规则分配给 {dr_agent}"
+            return dr_agent, note
+        for fb in ("gemini", "kimi", "cursor", *customs, "codex"):
+            if fb != dr_agent and _check_agent_ready(fb, health_cache):
+                return fb, f"深度研究主力 {dr_agent} 当前不可用，自动改派给 {fb}"
+        return dr_agent, f"警告：{dr_agent} 健康检查未通过，仍尝试执行"
+
+    # 2. Web Search / Regular Research / Text -> Gemini
     if cat in ("web_search", "research", "text"):
         preferred = routing.get(cat) or "gemini"
         if preferred == "auto":
@@ -447,7 +484,7 @@ def _resolve_step_agent(
                 return fb, f"首选 {preferred} 当前不可用，Host 已自动降级改派给 {fb}"
         return preferred, f"警告：{preferred} 健康检查未通过，仍尝试执行"
 
-    # 2. Hardest core coding -> Codex (or configured coding_hard)
+    # 3. Hardest core coding -> Codex (or configured coding_hard)
     if diff == "hard":
         hard_agent = routing.get("coding_hard") or "codex"
         if hard_agent == "auto":
@@ -460,20 +497,19 @@ def _resolve_step_agent(
                 return fb, f"高难核心主力 {hard_agent} 当前不可用，自动改派给 {fb}"
         return hard_agent, f"警告：{hard_agent} 健康检查未通过，仍尝试执行"
 
-    # 3. Normal / Easy coding, testing, review -> Flexible non-Codex pool (Antigravity Gemini / Kimi / Cursor / Custom)
+    # 4. Normal / Easy coding, testing, review -> Flexible non-Codex pool (Antigravity Gemini / Kimi / Cursor / Custom)
     configured = routing.get(cat) or "auto"
     if configured != "auto":
         if _check_agent_ready(configured, health_cache):
             note = f"按指定策略分配给 {configured}" if sug and sug != configured else None
             return configured, note
     else:
-        # Respect planner's flexible choice if it's in the non-Codex coding pool
         if sug in flex_pool and _check_agent_ready(sug, health_cache):
-            return sug, f"⚡ 常规/轻量任务：灵活分配给 {sug}（保留 Codex 处理最难内容）"
+            return sug, f"⚡ 常规/轻量任务：灵活分配给 {sug}（保留 Codex 处理深度研究与最难内容）"
         for candidate in flex_pool:
             if _check_agent_ready(candidate, health_cache):
                 note = (
-                    f"⚡ 常规/轻量编程已灵活改派给 {candidate}（保留 Codex 额度仅处理最难核心任务）"
+                    f"⚡ 常规/轻量编程已灵活改派给 {candidate}（保留 Codex 额度用于深度研究与最难核心任务）"
                     if sug == "codex"
                     else f"⚡ 常规/轻量任务：灵活分配给 {candidate}"
                 )
@@ -487,6 +523,7 @@ def _resolve_step_agent(
 
 def _build_planner_prompt(goal: str, cwd: str, routing: dict[str, str], default_sandbox: str) -> str:
     hard_agent = routing.get("coding_hard", "codex")
+    dr_agent = routing.get("deep_research", "codex")
     coding_mode = routing.get("coding", "auto")
     search_agent = routing.get("web_search", "gemini")
     text_agent = routing.get("text", "gemini")
@@ -509,12 +546,14 @@ def _build_planner_prompt(goal: str, cwd: str, routing: dict[str, str], default_
         f"## 用户任务目标\n{goal}\n\n"
         f"## 工作目录\n{cwd}\n\n"
         "## 团队分工规则（必须严格遵守，节省高端额度）\n"
-        f"1. **仅最难的核心编程任务**（复杂算法设计、高危跨模块架构重构、疑难并发/底层 Bug 攻关）：将 `difficulty` 标为 `hard`，分配给 **`{hard_agent}`**。\n"
+        f"1. **深度研究（`deep_research`）与最难的核心编程（`coding` + `difficulty=\"hard\"`）**：\n"
+        f"   - 深度源码剖析、复杂算法/物理/数学机理推演、多方案深度对比研究与疑难根因深挖 → `category=\"deep_research\"`、`difficulty=\"hard\"`，分配给 **`{dr_agent}`**。\n"
+        f"   - 复杂算法实现、高危跨模块架构重构、疑难并发/底层 Bug 攻关 → `category=\"coding\"`、`difficulty=\"hard\"`，分配给 **`{hard_agent}`**。\n"
         f"2. **常规与中低难度编程、UI 调整、脚手架、单元测试、常规代码审查**（`coding`、`testing`、`review`）：将 `difficulty` 标为 `normal` 或 `easy`，不要占用 `{hard_agent}`，也不要使用 `claude`，请{flex_desc}。\n"
-        f"3. **网页搜索 / 最新资料检索 / 技术调研 / 文本总结 / 文档与文案撰写**（`web_search`、`research`、`text`）：分配给 **`{search_agent}` / `{text_agent}`**。\n"
+        f"3. **网页搜索 / 外部资料检索 / 文本总结 / 文档与文案撰写**（`web_search`、`research` 常规、`text`）：分配给 **`{search_agent}` / `{text_agent}`**。\n"
         "4. 步骤数量控制在 1~6 个之间，切忌过度拆分；没有先后依赖的步骤请将 `depends_on` 设为空数组以便 Host 并行执行。\n"
         "5. 每个步骤的 `prompt` 必须自包含、用简体中文清晰写出具体操作对象和预期产出；如果依赖上游步骤，只需说明如何利用上游结果即可（Host 会自动把上游产出注入上下文）。\n"
-        f"6. 只读调研/搜索/审查步骤请将 `sandbox` 设为 `read-only`；需要改写代码或生成文件的步骤请设为 `{default_sandbox if default_sandbox in ('read-only', 'workspace-write') else 'workspace-write'}`。\n"
+        f"6. 只读研究/搜索/审查步骤请将 `sandbox` 设为 `read-only`；需要改写代码或生成文件的步骤请设为 `{default_sandbox if default_sandbox in ('read-only', 'workspace-write') else 'workspace-write'}`。\n"
         "7. 请保持快速规划（最多做 1~2 次轻量目录检查），直接输出符合 JSON Schema 的最终 JSON，不要输出多余闲聊。"
     )
 
@@ -525,11 +564,32 @@ def format_workflow_summary_zh(wf: WorkflowState) -> str:
         f"### 🤖 自动规划工作流报告：`{wf.workflow_id}`",
         f"- **任务标题**：{wf.title or wf.goal[:60]}",
         f"- **当前状态**：{status_label}（`{wf.status}`）",
-        f"- **分工策略**：规划=`{wf.planner_agent}` · 高难核心编程=`{wf.routing.get('coding_hard', 'codex')}` · 常规编程=`{'灵活(反重力Gemini/kimi/cursor)' if wf.routing.get('coding', 'auto') == 'auto' else wf.routing.get('coding')}` · 网页搜索/文本=`{wf.routing.get('web_search', 'gemini')}`",
+        f"- **分工策略**：规划=`{wf.planner_agent}` · 深度研究=`{wf.routing.get('deep_research', 'codex')}` · 高难核心编程=`{wf.routing.get('coding_hard', 'codex')}` · 常规编程=`{'灵活(反重力Gemini/kimi/cursor)' if wf.routing.get('coding', 'auto') == 'auto' else wf.routing.get('coding')}` · 网页搜索/文本=`{wf.routing.get('web_search', 'gemini')}`",
         f"- **工作目录**：`{wf.cwd}`",
     ]
     if wf.duration_ms is not None:
         lines.append(f"- **总耗时**：{wf.duration_ms / 1000:.1f} 秒")
+
+    if wf.quota_wait and wf.status in ("awaiting_quota_decision", "waiting_for_quota"):
+        qw = wf.quota_wait
+        epoch = qw.get("resume_at_epoch")
+        rem_sec = max(0, int(epoch - time.time())) if isinstance(epoch, (int, float)) else None
+        cd_text = format_countdown_zh(rem_sec)
+        backups = qw.get("available_backups") or []
+        lines.append("\n#### ⚠️ Agent 额度为 0 提示")
+        lines.append(
+            f"- **额度耗尽 Agent**：`{qw.get('agent')}`（阶段：{qw.get('step_title') or qw.get('phase')}）"
+        )
+        lines.append(
+            f"- **预计恢复时间**：{qw.get('resume_at') or '未提供精确时间'} | **剩余倒计时**：`{cd_text}`"
+        )
+        if backups:
+            lines.append(f"- **可切换备用 Agent**：{', '.join(f'`{b}`' for b in backups)}（推荐：`{qw.get('suggested_backup') or backups[0]}`）")
+        if wf.status == "awaiting_quota_decision":
+            lines.append("- **请选择**：①「继续等待额度恢复后自动续跑」或 ②「立即切换其他 Agent 继续完成」")
+        else:
+            lines.append("- **当前模式**：已开启「继续等待模式」，额度恢复后将自动续跑直至任务彻底完成（或遇到新问题需要决策）。")
+
     if wf.plan_summary_zh:
         lines.append(f"\n#### 📋 Codex 任务大纲总览\n{wf.plan_summary_zh}")
 
@@ -542,6 +602,7 @@ def format_workflow_summary_zh(wf: WorkflowState) -> str:
             icon = {
                 "completed": "✅",
                 "running": "⏳",
+                "quota_paused": "⏸️",
                 "failed": "❌",
                 "cancelled": "⏹️",
                 "skipped": "⏭️",
@@ -592,12 +653,15 @@ class WorkflowEngine:
         max_parallel: int = 2,
         max_retries: int = 1,
         routing_overrides: dict[str, str] | None = None,
+        quota_policy: str | None = None,
     ) -> WorkflowState:
         cwd_path = Path(cwd).expanduser().resolve()
         if not cwd_path.is_dir():
             raise FileNotFoundError(f"Working directory does not exist: {cwd_path}")
 
         routing = load_role_routing(routing_overrides)
+        host_cfg = load_host_settings()
+        eff_policy = quota_policy if quota_policy in ("ask", "wait", "switch") else str(host_cfg.get("quota_policy") or "ask")
         now = utc_now_iso()
         wf = WorkflowState(
             workflow_id=generate_workflow_id(),
@@ -613,6 +677,7 @@ class WorkflowEngine:
             default_sandbox=default_sandbox,
             planner_agent=routing.get("planner", "codex"),
             routing=routing,
+            quota_policy=eff_policy,
         )
         self.wf_store.save(wf)
         return wf
@@ -628,6 +693,7 @@ class WorkflowEngine:
         max_parallel: int = 2,
         max_retries: int = 1,
         routing_overrides: dict[str, str] | None = None,
+        quota_policy: str | None = None,
         wait_sec: float = 0.0,
     ) -> WorkflowState:
         wf = self.create_workflow(
@@ -639,6 +705,7 @@ class WorkflowEngine:
             max_parallel=max_parallel,
             max_retries=max_retries,
             routing_overrides=routing_overrides,
+            quota_policy=quota_policy,
         )
         self._spawn_worker(wf.workflow_id, mode="full")
         if wait_sec > 0:
@@ -662,11 +729,12 @@ class WorkflowEngine:
         wf = self.wf_store.load(workflow_id)
         reset_any = False
         for s in wf.steps:
-            if s.get("status") in ("failed", "cancelled", "skipped", "running"):
+            if s.get("status") in ("failed", "cancelled", "skipped", "running", "quota_paused"):
                 s["status"] = "pending"
                 s["error"] = None
                 reset_any = True
-        if not reset_any and wf.status in ("failed", "cancelled"):
+        wf.quota_wait = None
+        if not reset_any and wf.status in ("failed", "cancelled", "awaiting_quota_decision", "waiting_for_quota"):
             wf.status = "pending"
             wf.error = None
             self.wf_store.save(wf)
@@ -680,17 +748,103 @@ class WorkflowEngine:
             return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
         return self.wf_store.load(workflow_id)
 
+    def choose_quota_wait_async(self, workflow_id: str, *, wait_sec: float = 0.0) -> WorkflowState:
+        """User chose '继续等待额度恢复后自动续跑'."""
+        wf = self.wf_store.load(workflow_id)
+        if not wf.quota_wait:
+            raise RuntimeError("当前工作流未处于额度等待决策状态。")
+        if wf.worker_pid:
+            try:
+                kill_process_tree(wf.worker_pid)
+            except Exception:
+                pass
+            wf.worker_pid = None
+        agent = str(wf.quota_wait.get("agent") or wf.planner_agent)
+        wf.status = "waiting_for_quota"
+        wf.quota_policy = "wait"
+        wf.quota_wait["decision"] = "wait"
+        wf.error = None
+        update_quota_mode(agent, "waiting", workflow_id=wf.workflow_id)
+        self._log(
+            wf,
+            f"⏳ 你已选择「继续等待」：Host 将在后台等待 {agent} 额度恢复，恢复后自动续跑直至任务完成。",
+        )
+        wf.final_summary_zh = format_workflow_summary_zh(wf)
+        self.wf_store.save(wf)
+        self._spawn_worker(workflow_id, mode="quota_wait")
+        if wait_sec > 0:
+            return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
+        return self.wf_store.load(workflow_id)
+
+    def choose_quota_switch_async(
+        self,
+        workflow_id: str,
+        *,
+        target_agent: str | None = None,
+        wait_sec: float = 0.0,
+    ) -> WorkflowState:
+        """User chose '切换 Agent 立即继续完成任务'."""
+        wf = self.wf_store.load(workflow_id)
+        if not wf.quota_wait:
+            raise RuntimeError("当前工作流未处于额度等待决策状态。")
+        qw = wf.quota_wait
+        old_agent = str(qw.get("agent") or "")
+        phase = str(qw.get("phase") or "step")
+        step_id = qw.get("step_id")
+        backups = list(qw.get("available_backups") or [])
+        chosen = (target_agent or qw.get("suggested_backup") or (backups[0] if backups else "")).strip().lower()
+        if not chosen or chosen == old_agent:
+            health_cache: dict[str, bool] = {}
+            chosen = _pick_failover_agent(old_agent, str(qw.get("category") or "coding"), {old_agent}, health_cache) or ""
+        if not chosen:
+            raise RuntimeError(f"没有检测到除 {old_agent} 以外的可用备用 Agent。")
+
+        # Terminate any active quota waiter worker before spawning execution
+        if wf.worker_pid:
+            try:
+                kill_process_tree(wf.worker_pid)
+            except Exception:
+                pass
+            wf.worker_pid = None
+
+        if old_agent:
+            update_quota_mode(old_agent, "exhausted", workflow_id=wf.workflow_id)
+        wf.quota_wait = None
+        wf.error = None
+        if phase == "planning":
+            wf.planner_agent = chosen
+            wf.status = "planning"
+            self._log(wf, f"🔀 你已选择切换 Agent：规划阶段由 {old_agent} 切换为 {chosen}，立即继续生成大纲。")
+            self.wf_store.save(wf)
+            self._spawn_worker(workflow_id, mode="full")
+        else:
+            for s in wf.steps:
+                if s.get("id") == step_id or s.get("status") == "quota_paused":
+                    s["agent"] = chosen
+                    s["status"] = "pending"
+                    s["error"] = None
+                    s["routing_note"] = f"🔀 {old_agent} 额度耗尽，按你的选择切换至 {chosen} 继续执行"
+            wf.status = "running"
+            self._log(wf, f"🔀 你已选择切换 Agent：步骤 [{step_id}] 由 {old_agent} 切换为 {chosen}，立即继续执行。")
+            self.wf_store.save(wf)
+            self._spawn_worker(workflow_id, mode="execute")
+
+        if wait_sec > 0:
+            return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
+        return self.wf_store.load(workflow_id)
+
     def stop_workflow(self, workflow_id: str) -> WorkflowState:
         wf = self.wf_store.load(workflow_id)
         wf.status = "cancelled"
         wf.error = "已由用户或主控手动终止"
+        wf.quota_wait = None
         if wf.planner_task_id:
             try:
                 self.runner.stop_task(wf.planner_task_id)
             except Exception:
                 pass
         for s in wf.steps:
-            if s.get("status") == "running" and s.get("task_id"):
+            if s.get("status") in ("running", "quota_paused") and s.get("task_id"):
                 try:
                     self.runner.stop_task(str(s["task_id"]))
                 except Exception:
@@ -710,7 +864,13 @@ class WorkflowEngine:
         deadline = time.monotonic() + wait_sec
         while time.monotonic() < deadline:
             wf = self.wf_store.load(workflow_id)
-            if wf.status in ("completed", "failed", "cancelled", "awaiting_approval"):
+            if wf.status in (
+                "completed",
+                "failed",
+                "cancelled",
+                "awaiting_approval",
+                "awaiting_quota_decision",
+            ):
                 return wf
             time.sleep(0.5)
         return self.wf_store.load(workflow_id)
@@ -749,27 +909,161 @@ class WorkflowEngine:
             close_fds=True,
         )
 
+    def _pause_for_quota(
+        self,
+        wf: WorkflowState,
+        *,
+        agent: str,
+        error_text: str,
+        phase: str,
+        category: str,
+        step_id: str | None = None,
+        step_title: str | None = None,
+        task_id: str | None = None,
+        health_cache: dict[str, bool],
+    ) -> WorkflowState:
+        """Record quota=0 event, compute countdown, and either pause for decision or enter wait mode."""
+        policy = wf.quota_policy or str(load_host_settings().get("quota_policy") or "ask")
+        qinfo = parse_quota_reset_info(error_text)
+        backups = _list_available_backups(agent, category, {agent}, health_cache)
+        suggested = backups[0] if backups else None
+        mode = "waiting" if policy == "wait" else "awaiting_decision"
+        record_quota_exhausted(
+            agent,
+            error_text,
+            workflow_id=wf.workflow_id,
+            step_id=step_id,
+            task_id=task_id,
+            mode=mode,
+        )
+        wf.quota_wait = {
+            "agent": agent,
+            "phase": phase,
+            "step_id": step_id,
+            "step_title": step_title or ("任务大纲规划" if phase == "planning" else step_id),
+            "category": category,
+            "error": str(error_text or "")[:400],
+            "has_exact_time": qinfo["has_exact_time"],
+            "resume_at": qinfo["resume_at"],
+            "resume_at_epoch": qinfo["resume_at_epoch"],
+            "source_hint": qinfo["source_hint"],
+            "suggested_backup": suggested,
+            "available_backups": backups,
+            "detected_at": utc_now_iso(),
+            "decision": "wait" if policy == "wait" else None,
+        }
+        cd_str = format_countdown_zh(qinfo["remaining_sec"])
+        if policy == "wait":
+            wf.status = "waiting_for_quota"
+            self._log(
+                wf,
+                f"⏳ {agent} 额度为 0（预计恢复倒计时：{cd_str}），当前已处于「继续等待模式」，将自动等待恢复后续跑。",
+            )
+        else:
+            wf.status = "awaiting_quota_decision"
+            self._log(
+                wf,
+                f"⚠️ {agent} 额度已耗尽（恢复倒计时：{cd_str}）。工作流已暂停，请决定：① 继续等待恢复后自动续跑，或 ② 切换为备用 Agent（推荐：{suggested or '无'}）。",
+            )
+        wf.final_summary_zh = format_workflow_summary_zh(wf)
+        self.wf_store.save(wf)
+        self.wf_store.write_report(wf.workflow_id, wf.final_summary_zh)
+        return wf
+
+    def _run_quota_wait_loop(self, wf: WorkflowState) -> WorkflowState:
+        """Sleep interruptibly until quota reset time (or probe interval), then prepare to resume."""
+        qw = wf.quota_wait or {}
+        agent = str(qw.get("agent") or wf.planner_agent)
+        probe_sec = int(load_host_settings().get("probe_interval_sec") or 300)
+        epoch = qw.get("resume_at_epoch")
+        if isinstance(epoch, (int, float)):
+            # Add a small buffer after the reported reset timestamp so the quota window is open
+            raw_rem = float(epoch) - time.time()
+            buffer_sec = 10.0 if raw_rem > 30 else 1.0
+            target_epoch = float(epoch) + buffer_sec
+            rem = max(0, int(target_epoch - time.time()))
+            self._log(
+                wf,
+                f"⏳ 后台守望中：等待 {agent} 额度恢复至 {qw.get('resume_at')}（当前剩余 {format_countdown_zh(rem)}）...",
+            )
+        else:
+            target_epoch = time.time() + probe_sec
+            self._log(
+                wf,
+                f"⏳ 后台守望中：{agent} 未返回精确恢复时间，将在 {probe_sec} 秒后自动重新尝试执行...",
+            )
+
+        my_pid = os.getpid()
+        while time.time() < target_epoch:
+            fresh = self.wf_store.load(wf.workflow_id)
+            if fresh.status != "waiting_for_quota" or (fresh.worker_pid and fresh.worker_pid != my_pid):
+                # User cancelled, switched agent, or another worker took over mid-wait
+                return fresh
+            time.sleep(min(2.0, max(0.2, target_epoch - time.time())))
+
+        wf = self.wf_store.load(wf.workflow_id)
+        if wf.status != "waiting_for_quota" or (wf.worker_pid and wf.worker_pid != my_pid):
+            return wf
+
+        clear_quota_state(agent)
+        phase = str((wf.quota_wait or {}).get("phase") or "step")
+        step_id = (wf.quota_wait or {}).get("step_id")
+        wf.quota_wait = None
+        if phase == "planning":
+            wf.status = "planning"
+            self._log(wf, f"🔔 预计恢复时间已到！Host 正在自动重新启动 {agent} 进行大纲规划...")
+        else:
+            for s in wf.steps:
+                if s.get("id") == step_id or s.get("status") == "quota_paused":
+                    s["status"] = "pending"
+                    s["error"] = None
+            wf.status = "running"
+            self._log(wf, f"🔔 预计恢复时间已到！Host 正在自动唤醒 {agent} 继续执行步骤 [{step_id}] 及后续全部任务...")
+        self.wf_store.save(wf)
+        return wf
+
     def run_workflow_worker(self, workflow_id: str, *, mode: str = "full") -> WorkflowState:
         start_perf = time.perf_counter()
+        my_pid = os.getpid()
         wf = self.wf_store.load(workflow_id)
-        wf.worker_pid = os.getpid()
+        wf.worker_pid = my_pid
         self.wf_store.save(wf)
 
         try:
-            if mode == "full" and not wf.steps:
-                wf = self._run_planning_phase(wf)
-                if wf.status in ("failed", "cancelled"):
-                    return self._finalize(wf, start_perf)
-                if not wf.auto_execute:
-                    wf.status = "awaiting_approval"
-                    wf.worker_pid = None
-                    wf.final_summary_zh = format_workflow_summary_zh(wf)
-                    self._log(wf, "Codex 已完成任务大纲规划，正在等待你在面板中确认并启动执行。")
-                    self.wf_store.write_report(wf.workflow_id, wf.final_summary_zh)
+            while True:
+                wf = self.wf_store.load(workflow_id)
+                if wf.worker_pid and wf.worker_pid != my_pid:
                     return wf
+                if wf.status == "cancelled":
+                    return self._finalize(wf, start_perf)
 
-            wf = self._run_execution_phase(wf)
-            return self._finalize(wf, start_perf)
+                if wf.status == "waiting_for_quota" or mode == "quota_wait":
+                    mode = "full"
+                    if wf.status == "waiting_for_quota":
+                        wf = self._run_quota_wait_loop(wf)
+                        if wf.worker_pid and wf.worker_pid != my_pid:
+                            return wf
+                        if wf.status in ("cancelled", "awaiting_quota_decision"):
+                            return self._finalize(wf, start_perf)
+
+                if not wf.steps:
+                    wf = self._run_planning_phase(wf)
+                    if wf.status == "waiting_for_quota":
+                        continue
+                    if wf.status in ("failed", "cancelled", "awaiting_quota_decision"):
+                        return self._finalize(wf, start_perf)
+                    if not wf.auto_execute:
+                        wf.status = "awaiting_approval"
+                        wf.worker_pid = None
+                        wf.final_summary_zh = format_workflow_summary_zh(wf)
+                        self._log(wf, "Codex 已完成任务大纲规划，正在等待你在面板中确认并启动执行。")
+                        self.wf_store.write_report(wf.workflow_id, wf.final_summary_zh)
+                        return wf
+
+                wf = self._run_execution_phase(wf)
+                if wf.status == "waiting_for_quota":
+                    continue
+                return self._finalize(wf, start_perf)
         except Exception as exc:
             wf = self.wf_store.load(workflow_id)
             wf.status = "failed"
@@ -825,6 +1119,17 @@ class WorkflowEngine:
             return wf
 
         if (plan_meta.status != "completed" or not plan_meta.final_response) and _is_quota_error(plan_meta.error):
+            policy = wf.quota_policy or str(load_host_settings().get("quota_policy") or "ask")
+            if policy in ("ask", "wait"):
+                return self._pause_for_quota(
+                    wf,
+                    agent=planner_agent,
+                    error_text=plan_meta.error or "Usage limit reached",
+                    phase="planning",
+                    category="coding",
+                    task_id=plan_meta.task_id,
+                    health_cache=health_cache,
+                )
             backup_planner = _pick_failover_agent(planner_agent, "coding", {planner_agent}, health_cache)
             if backup_planner:
                 self._log(
@@ -938,7 +1243,12 @@ class WorkflowEngine:
             if dep_blocks:
                 sections.append("【上游步骤产出（供你直接复用）】\n" + "\n\n".join(dep_blocks))
 
-        if step.category in ("web_search", "research"):
+        if step.category == "deep_research":
+            sections.append(
+                "【深度研究输出要求】\n"
+                "请进行深入严谨的技术/源码/机理分析，列出关键证据、公式或代码依据与多方案权衡，并用简体中文输出结构化深度研究结论。"
+            )
+        elif step.category in ("web_search", "research"):
             sections.append(
                 "【联网检索与文本输出提示】\n"
                 "请优先使用内置网页搜索/网页抓取工具获取最新准确信息，给出清晰来源要点，并用简体中文输出结构化结论。"
@@ -1009,8 +1319,26 @@ class WorkflowEngine:
                 self._update_step(workflow_id, step)
                 return
 
-            if attempt < max_attempts:
-                if _is_quota_error(step.error):
+            if _is_quota_error(step.error):
+                fresh_wf = self.wf_store.load(workflow_id)
+                policy = fresh_wf.quota_policy or str(load_host_settings().get("quota_policy") or "ask")
+                if policy in ("ask", "wait"):
+                    step.status = "quota_paused"
+                    self._update_step(workflow_id, step)
+                    fresh_wf = self.wf_store.load(workflow_id)
+                    self._pause_for_quota(
+                        fresh_wf,
+                        agent=step.agent,
+                        error_text=step.error,
+                        phase="step",
+                        category=step.category,
+                        step_id=step.id,
+                        step_title=step.title,
+                        task_id=step.task_id,
+                        health_cache=health_cache,
+                    )
+                    return
+                if attempt < max_attempts:
                     backup = _pick_failover_agent(step.agent, step.category, tried_agents, health_cache)
                     if backup:
                         old_agent = step.agent
@@ -1022,6 +1350,8 @@ class WorkflowEngine:
                             f"⚠️ 步骤 [{step.id}] {old_agent} 触发额度上限，Host 自动故障转移至 {backup} 继续执行...",
                         )
                         continue
+
+            if attempt < max_attempts:
                 self._log(
                     self.wf_store.load(workflow_id),
                     f"⚠️ 步骤 [{step.id}] 第 {attempt} 次执行失败（{step.error[:120]}），Host 正在自动重试...",
@@ -1051,7 +1381,7 @@ class WorkflowEngine:
 
         while True:
             wf = self.wf_store.load(wf.workflow_id)
-            if wf.status == "cancelled":
+            if wf.status in ("cancelled", "awaiting_quota_decision", "waiting_for_quota"):
                 return wf
 
             step_map = {s["id"]: s for s in wf.steps}
@@ -1077,6 +1407,8 @@ class WorkflowEngine:
                 if all(step_map.get(d, {}).get("status") == "completed" for d in (s.get("depends_on") or []))
             ]
             if not ready:
+                if any(s.get("status") == "quota_paused" for s in wf.steps):
+                    return self.wf_store.load(wf.workflow_id)
                 wf.status = "failed"
                 wf.error = "检测到循环依赖或无法满足的步骤依赖关系，已停止执行。"
                 self._log(wf, wf.error)
@@ -1093,7 +1425,9 @@ class WorkflowEngine:
                         fut.result()
 
         wf = self.wf_store.load(wf.workflow_id)
-        if wf.status != "cancelled":
+        if wf.status not in ("cancelled", "awaiting_quota_decision", "waiting_for_quota"):
+            if any(s.get("status") == "quota_paused" for s in wf.steps):
+                return wf
             any_failed = any(s.get("status") in ("failed", "skipped") for s in wf.steps)
             wf.status = "failed" if any_failed else "completed"
             self.wf_store.save(wf)
@@ -1102,7 +1436,7 @@ class WorkflowEngine:
     def _finalize(self, wf: WorkflowState, start_perf: float) -> WorkflowState:
         final_status = wf.status
         wf = self.wf_store.load(wf.workflow_id)
-        if final_status in ("completed", "failed", "cancelled"):
+        if final_status in ("completed", "failed", "cancelled", "awaiting_quota_decision"):
             wf.status = final_status
         wf.worker_pid = None
         wf.duration_ms = int((time.perf_counter() - start_perf) * 1000)
