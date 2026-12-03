@@ -24,6 +24,7 @@ from agentctl.adapters import get_adapter, list_adapters  # noqa: E402
 from agentctl.adapters.custom import save_custom_adapter  # noqa: E402
 from agentctl.core.quota import (  # noqa: E402
     clear_quota_state,
+    collect_live_quotas,
     load_host_settings,
     load_quota_states,
     save_host_settings,
@@ -124,6 +125,7 @@ def _build_snapshot(
         "routing": load_role_routing(),
         "hostSettings": load_host_settings(),
         "quotaStates": load_quota_states(),
+        "liveQuotas": collect_live_quotas(),
         "geminiDesktopAvailable": _find_gemini_desktop_exe() is not None,
         "health": health,
     }
@@ -481,6 +483,8 @@ TOOLS: list[dict[str, Any]] = [
                         "retry",
                         "wait_quota",
                         "switch_agent",
+                        "complete_handoff",
+                        "fallback_handoff",
                         "stop",
                         "delete",
                         "set_routing",
@@ -491,15 +495,23 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "workflow_id": {
                     "type": "string",
-                    "description": "Target workflow ID (required for approve/retry/wait_quota/switch_agent/stop/delete).",
+                    "description": "Target workflow ID (required for workflow actions).",
                 },
                 "target_agent": {
                     "type": "string",
-                    "description": "Optional backup agent name when action='switch_agent' (e.g. 'gemini', 'kimi', 'cursor').",
+                    "description": "Optional backup/local agent name when action='switch_agent' or 'fallback_handoff'.",
+                },
+                "result_text": {
+                    "type": "string",
+                    "description": "Returned code/verification result from Gemini Desktop App Task mode when action='complete_handoff'.",
                 },
                 "autopilot_enabled": {
                     "type": "boolean",
                     "description": "Enable/disable Host Autopilot mode when action='set_settings'.",
+                },
+                "compact_sidebar": {
+                    "type": "boolean",
+                    "description": "Enable/disable compact right-sidebar dock mode when action='set_settings'.",
                 },
                 "quota_policy": {
                     "type": "string",
@@ -795,6 +807,8 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
             patch: dict[str, Any] = {}
             if "autopilot_enabled" in args and args["autopilot_enabled"] is not None:
                 patch["autopilot_enabled"] = bool(args["autopilot_enabled"])
+            if "compact_sidebar" in args and args["compact_sidebar"] is not None:
+                patch["compact_sidebar"] = bool(args["compact_sidebar"])
             if args.get("quota_policy"):
                 patch["quota_policy"] = str(args["quota_policy"])
             updated_cfg = save_host_settings(patch)
@@ -845,6 +859,24 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
                 msg += f"\n- **额度恢复守望命令**：`python -m agentctl wait {wf.workflow_id} --timeout 0`（后台 0 token 守望，恢复后自动续跑至任务完成或需要决策）"
         elif action == "switch_agent":
             wf = engine.choose_quota_switch_async(
+                wf_id,
+                target_agent=args.get("target_agent"),
+                wait_sec=wait_sec,
+            )
+            msg = format_workflow_summary_zh(wf)
+            if wf.status in ("planning", "running"):
+                msg += f"\n- **自动唤醒守望命令**：`python -m agentctl wait {wf.workflow_id}`"
+        elif action == "complete_handoff":
+            wf = engine.complete_external_handoff_async(
+                wf_id,
+                str(args.get("result_text") or ""),
+                wait_sec=wait_sec,
+            )
+            msg = format_workflow_summary_zh(wf)
+            if wf.status in ("planning", "running"):
+                msg += f"\n- **自动唤醒守望命令**：`python -m agentctl wait {wf.workflow_id}`"
+        elif action == "fallback_handoff":
+            wf = engine.fallback_external_handoff_async(
                 wf_id,
                 target_agent=args.get("target_agent"),
                 wait_sec=wait_sec,
@@ -957,7 +989,7 @@ def main() -> int:
                         },
                         "serverInfo": {
                             "name": "agent-host-orchestrator",
-                            "version": "1.4.0",
+                            "version": "1.5.0",
                         },
                     },
                 )

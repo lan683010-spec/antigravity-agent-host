@@ -1,8 +1,8 @@
 {
   "name": "agent-host",
   "displayName": "Agent Host (Multi-Agent Orchestrator)",
-  "version": "1.4.0",
-  "description": "Autonomous Codex-Host style multi-agent orchestrator for Antigravity. Pinned top-right Host Autopilot toggle & live quota=0 recovery countdown (Wait-to-Resume or Switch Agent); Codex plans outlines, leads deep research & hardest core coding; Antigravity Gemini / Kimi / Cursor / custom agents handle regular coding; Gemini handles web search & text; zero-token native wake-up via agentctl wait.",
+  "version": "1.5.0",
+  "description": "Autonomous Codex-Host style multi-agent orchestrator for Antigravity. Compact right-sidebar dock beside chat with Host Autopilot toggle & live Codex 5h/7d + multi-agent quota telemetry; quota=0 countdown & Wait-to-Resume/Switch Agent; Codex plans outlines, leads deep research & hardest core coding; regular coding pool includes Antigravity Gemini, Gemini App (Task remote sandbox background handoff), Kimi, Cursor & custom agents.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "启动自动规划流水线：让 Codex 负责大纲规划、深度研究与最难核心编程，反重力 Gemini/Kimi/Cursor 负责常规编程，Gemini 负责联网搜索与文档整理",

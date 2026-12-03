@@ -32,6 +32,7 @@ from agentctl.adapters import get_adapter
 from agentctl.adapters.custom import load_custom_adapters
 from agentctl.core.quota import (
     clear_quota_state,
+    find_gemini_desktop_exe,
     format_countdown_zh,
     is_quota_error,
     load_host_settings,
@@ -92,6 +93,7 @@ WORKFLOW_STATUS_ZH: dict[str, str] = {
     "awaiting_approval": "大纲已生成，等待人工批准",
     "awaiting_quota_decision": "⚠️ Agent 额度已耗尽，等待选择「继续等待」或「切换 Agent」",
     "waiting_for_quota": "⏳ 等待额度恢复中（恢复后自动继续执行）",
+    "awaiting_external_handoff": "✨ 等待 Gemini 应用端（Task 远程电脑模式）回传（后台待命）",
     "running": "Host 正在全自动执行各子任务",
     "completed": "全流程已自动完成",
     "failed": "部分步骤执行失败",
@@ -141,7 +143,7 @@ PLAN_OUTPUT_SCHEMA: dict[str, Any] = {
                     },
                     "agent": {
                         "type": "string",
-                        "enum": ["codex", "gemini", "cursor", "kimi"],
+                        "enum": ["codex", "gemini", "gemini_app", "cursor", "kimi"],
                     },
                     "sandbox": {
                         "type": "string",
@@ -270,6 +272,7 @@ class WorkflowState:
     error: str | None = None
     quota_policy: str = "ask"  # "ask" | "wait" | "switch"
     quota_wait: dict[str, Any] | None = None
+    external_handoff: dict[str, Any] | None = None
     logs: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -391,6 +394,10 @@ def _check_agent_ready(agent_name: str, cache: dict[str, bool]) -> bool:
     key = agent_name.strip().lower()
     if key in cache:
         return cache[key]
+    if key == "gemini_app":
+        ok = find_gemini_desktop_exe() is not None
+        cache[key] = ok
+        return ok
     try:
         report = get_adapter(key).health_check()
         ok = bool(report.available and (report.authenticated is not False))
@@ -497,13 +504,19 @@ def _resolve_step_agent(
                 return fb, f"高难核心主力 {hard_agent} 当前不可用，自动改派给 {fb}"
         return hard_agent, f"警告：{hard_agent} 健康检查未通过，仍尝试执行"
 
-    # 4. Normal / Easy coding, testing, review -> Flexible non-Codex pool (Antigravity Gemini / Kimi / Cursor / Custom)
+    # 4. Normal / Easy coding, testing, review -> Flexible non-Codex pool
+    #    (Antigravity Gemini / Gemini 应用端 Task 远程模式 / Kimi / Cursor / Custom)
     configured = routing.get(cat) or "auto"
-    if configured != "auto":
+    if configured == "gemini_app":
+        if _check_agent_ready("gemini_app", health_cache):
+            return "gemini_app", "✨ 按指定策略交由 Gemini 应用端（Task 远程电脑编程与验证，后台待命不弹窗）"
+    elif configured != "auto":
         if _check_agent_ready(configured, health_cache):
             note = f"按指定策略分配给 {configured}" if sug and sug != configured else None
             return configured, note
     else:
+        if sug == "gemini_app" and _check_agent_ready("gemini_app", health_cache):
+            return "gemini_app", "✨ 独立编程与远程沙箱验证：分配给 Gemini 应用端（Task 模式，后台交接不弹窗）"
         if sug in flex_pool and _check_agent_ready(sug, health_cache):
             return sug, f"⚡ 常规/轻量任务：灵活分配给 {sug}（保留 Codex 处理深度研究与最难内容）"
         for candidate in flex_pool:
@@ -533,8 +546,15 @@ def _build_planner_prompt(goal: str, cwd: str, routing: dict[str, str], default_
         if customs
         else ""
     )
+    gemini_app_hint = (
+        "、**`gemini_app`**（Gemini 应用端 Task 模式：可在远程云端电脑沙箱中独立编程并运行验证，适合独立脚本/算法验证/原型模块，涉及直接修改本机多文件仓库时请优先用 `gemini`/`kimi`/`cursor`）"
+        if find_gemini_desktop_exe() is not None
+        else ""
+    )
     flex_desc = (
-        "按任务特点灵活分配给 **`gemini`**（反重力 Gemini 常规开发与改写）、**`kimi`**（中文理解与快速实现）、**`cursor`**（IDE 级文件编辑与重构）"
+        "按任务特点灵活分配给 **`gemini`**（反重力 Gemini 常规开发与改写）"
+        + gemini_app_hint
+        + "、**`kimi`**（中文理解与快速实现）、**`cursor`**（IDE 级文件编辑与重构）"
         + custom_hint
         + "（不要分配给 `claude`）"
         if coding_mode == "auto"
@@ -564,7 +584,7 @@ def format_workflow_summary_zh(wf: WorkflowState) -> str:
         f"### 🤖 自动规划工作流报告：`{wf.workflow_id}`",
         f"- **任务标题**：{wf.title or wf.goal[:60]}",
         f"- **当前状态**：{status_label}（`{wf.status}`）",
-        f"- **分工策略**：规划=`{wf.planner_agent}` · 深度研究=`{wf.routing.get('deep_research', 'codex')}` · 高难核心编程=`{wf.routing.get('coding_hard', 'codex')}` · 常规编程=`{'灵活(反重力Gemini/kimi/cursor)' if wf.routing.get('coding', 'auto') == 'auto' else wf.routing.get('coding')}` · 网页搜索/文本=`{wf.routing.get('web_search', 'gemini')}`",
+        f"- **分工策略**：规划=`{wf.planner_agent}` · 深度研究=`{wf.routing.get('deep_research', 'codex')}` · 高难核心编程=`{wf.routing.get('coding_hard', 'codex')}` · 常规编程=`{'灵活(反重力Gemini/gemini_app/kimi/cursor)' if wf.routing.get('coding', 'auto') == 'auto' else wf.routing.get('coding')}` · 网页搜索/文本=`{wf.routing.get('web_search', 'gemini')}`",
         f"- **工作目录**：`{wf.cwd}`",
     ]
     if wf.duration_ms is not None:
@@ -590,6 +610,18 @@ def format_workflow_summary_zh(wf: WorkflowState) -> str:
         else:
             lines.append("- **当前模式**：已开启「继续等待模式」，额度恢复后将自动续跑直至任务彻底完成（或遇到新问题需要决策）。")
 
+    if wf.external_handoff and wf.status == "awaiting_external_handoff":
+        eh = wf.external_handoff
+        fb_list = eh.get("available_local_fallbacks") or []
+        lines.append("\n#### ✨ Gemini 应用端（Task 远程电脑编程与验证）后台交接待命")
+        lines.append(f"- **待执行步骤**：`{eh.get('step_id')}` — {eh.get('step_title')}")
+        lines.append(f"- **已生成指令文件**：`{eh.get('prompt_file')}`（后台静默就绪，未自动弹出窗口）")
+        lines.append(
+            "- **操作方式**：在右侧栏精简面板点击「📋 复制 Task 指令」→ 交给 Gemini 应用端 Task 模式在远程电脑编程并验证 → 将产出结果粘贴回控制台点击「✅ 提交回传并续跑」；或点击「🔀 改用本地 CLI 执行」"
+            + (f"（可用：{', '.join(fb_list)}）" if fb_list else "")
+            + "。"
+        )
+
     if wf.plan_summary_zh:
         lines.append(f"\n#### 📋 Codex 任务大纲总览\n{wf.plan_summary_zh}")
 
@@ -603,6 +635,7 @@ def format_workflow_summary_zh(wf: WorkflowState) -> str:
                 "completed": "✅",
                 "running": "⏳",
                 "quota_paused": "⏸️",
+                "awaiting_handoff": "✨",
                 "failed": "❌",
                 "cancelled": "⏹️",
                 "skipped": "⏭️",
@@ -729,12 +762,19 @@ class WorkflowEngine:
         wf = self.wf_store.load(workflow_id)
         reset_any = False
         for s in wf.steps:
-            if s.get("status") in ("failed", "cancelled", "skipped", "running", "quota_paused"):
+            if s.get("status") in ("failed", "cancelled", "skipped", "running", "quota_paused", "awaiting_handoff"):
                 s["status"] = "pending"
                 s["error"] = None
                 reset_any = True
         wf.quota_wait = None
-        if not reset_any and wf.status in ("failed", "cancelled", "awaiting_quota_decision", "waiting_for_quota"):
+        wf.external_handoff = None
+        if not reset_any and wf.status in (
+            "failed",
+            "cancelled",
+            "awaiting_quota_decision",
+            "waiting_for_quota",
+            "awaiting_external_handoff",
+        ):
             wf.status = "pending"
             wf.error = None
             self.wf_store.save(wf)
@@ -744,6 +784,73 @@ class WorkflowEngine:
             wf.error = None
             self.wf_store.save(wf)
             self._spawn_worker(workflow_id, mode="execute")
+        if wait_sec > 0:
+            return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
+        return self.wf_store.load(workflow_id)
+
+    def complete_external_handoff_async(
+        self,
+        workflow_id: str,
+        result_text: str,
+        *,
+        wait_sec: float = 0.0,
+    ) -> WorkflowState:
+        """Accept result returned from Gemini App (Task mode) and automatically resume remaining steps."""
+        wf = self.wf_store.load(workflow_id)
+        if not wf.external_handoff:
+            raise RuntimeError("当前工作流未处于 Gemini 应用端交接等待状态。")
+        eh = wf.external_handoff
+        step_id = eh.get("step_id")
+        clean_res = (result_text or "").strip() or "（已完成 Gemini 应用端 Task 远程编程与验证）"
+        for s in wf.steps:
+            if s.get("id") == step_id or s.get("status") == "awaiting_handoff":
+                s["status"] = "completed"
+                s["finished_at"] = utc_now_iso()
+                s["final_response"] = clean_res
+                s["summary_zh"] = reply_summary_zh(clean_res) if len(clean_res) > 300 else clean_res
+                s["error"] = None
+                break
+        wf.external_handoff = None
+        wf.error = None
+        wf.status = "running"
+        self._log(wf, f"✅ 已收到 Gemini 应用端（Task 模式）步骤 [{step_id}] 回传结果，Host 自动续跑后续步骤。")
+        wf.final_summary_zh = format_workflow_summary_zh(wf)
+        self.wf_store.save(wf)
+        self._spawn_worker(workflow_id, mode="execute")
+        if wait_sec > 0:
+            return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
+        return self.wf_store.load(workflow_id)
+
+    def fallback_external_handoff_async(
+        self,
+        workflow_id: str,
+        *,
+        target_agent: str | None = None,
+        wait_sec: float = 0.0,
+    ) -> WorkflowState:
+        """Reassign a pending Gemini App handoff step to a local CLI agent and run immediately."""
+        wf = self.wf_store.load(workflow_id)
+        if not wf.external_handoff:
+            raise RuntimeError("当前工作流未处于 Gemini 应用端交接等待状态。")
+        eh = wf.external_handoff
+        step_id = eh.get("step_id")
+        fallbacks = list(eh.get("available_local_fallbacks") or [])
+        chosen = (target_agent or (fallbacks[0] if fallbacks else "gemini")).strip().lower()
+        if chosen == "gemini_app":
+            chosen = fallbacks[0] if fallbacks else "gemini"
+        for s in wf.steps:
+            if s.get("id") == step_id or s.get("status") == "awaiting_handoff":
+                s["agent"] = chosen
+                s["status"] = "pending"
+                s["error"] = None
+                s["routing_note"] = f"🔀 已从 Gemini 应用端交接切换至本地 CLI（{chosen}）执行"
+                break
+        wf.external_handoff = None
+        wf.error = None
+        wf.status = "running"
+        self._log(wf, f"🔀 步骤 [{step_id}] 已改由本地 {chosen} 执行，Host 立即续跑。")
+        self.wf_store.save(wf)
+        self._spawn_worker(workflow_id, mode="execute")
         if wait_sec > 0:
             return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
         return self.wf_store.load(workflow_id)
@@ -838,17 +945,19 @@ class WorkflowEngine:
         wf.status = "cancelled"
         wf.error = "已由用户或主控手动终止"
         wf.quota_wait = None
+        wf.external_handoff = None
         if wf.planner_task_id:
             try:
                 self.runner.stop_task(wf.planner_task_id)
             except Exception:
                 pass
         for s in wf.steps:
-            if s.get("status") in ("running", "quota_paused") and s.get("task_id"):
-                try:
-                    self.runner.stop_task(str(s["task_id"]))
-                except Exception:
-                    pass
+            if s.get("status") in ("running", "quota_paused", "awaiting_handoff"):
+                if s.get("task_id"):
+                    try:
+                        self.runner.stop_task(str(s["task_id"]))
+                    except Exception:
+                        pass
                 s["status"] = "cancelled"
         if wf.worker_pid:
             try:
@@ -870,6 +979,7 @@ class WorkflowEngine:
                 "cancelled",
                 "awaiting_approval",
                 "awaiting_quota_decision",
+                "awaiting_external_handoff",
             ):
                 return wf
             time.sleep(0.5)
@@ -1265,6 +1375,42 @@ class WorkflowEngine:
             return
         step = WorkflowStep.from_dict(step_dict)
 
+        # Scheme A (Background Handoff, no popup window): Gemini Desktop App Task Mode
+        if step.agent == "gemini_app":
+            full_prompt = (
+                "【请在 Gemini 应用端 Task 模式（远程电脑沙箱）中执行以下编程与验证任务】\n"
+                "完成后请输出：1) 最终验证通过的代码；2) 远程运行测试结果与关键结论（简体中文）。\n\n"
+                + self._build_step_prompt(wf, step)
+            )
+            wdir = self.wf_store.resolve_workflow_dir(wf.workflow_id)
+            prompt_file = wdir / f"handoff_{step.id}.md"
+            prompt_file.write_text(full_prompt, encoding="utf-8")
+            step.status = "awaiting_handoff"
+            step.started_at = step.started_at or utc_now_iso()
+            step.error = None
+            self._update_step(workflow_id, step)
+            fresh_wf = self.wf_store.load(workflow_id)
+            hc: dict[str, bool] = {}
+            fallbacks = _list_available_backups("gemini_app", step.category, {"gemini_app"}, hc)
+            fresh_wf.status = "awaiting_external_handoff"
+            fresh_wf.external_handoff = {
+                "agent": "gemini_app",
+                "step_id": step.id,
+                "step_title": step.title,
+                "prompt_text": full_prompt,
+                "prompt_file": str(prompt_file),
+                "available_local_fallbacks": fallbacks,
+                "created_at": utc_now_iso(),
+            }
+            self._log(
+                fresh_wf,
+                f"✨ 步骤 [{step.id}] {step.title} 已在后台打包为 Gemini 应用端 Task 指令（未自动弹窗），等待复制执行并回传结果，或改用本地 CLI 执行。",
+            )
+            fresh_wf.final_summary_zh = format_workflow_summary_zh(fresh_wf)
+            self.wf_store.save(fresh_wf)
+            self.wf_store.write_report(fresh_wf.workflow_id, fresh_wf.final_summary_zh)
+            return
+
         max_attempts = wf.max_retries + 1
         tried_agents: set[str] = set()
         health_cache: dict[str, bool] = {}
@@ -1381,7 +1527,7 @@ class WorkflowEngine:
 
         while True:
             wf = self.wf_store.load(wf.workflow_id)
-            if wf.status in ("cancelled", "awaiting_quota_decision", "waiting_for_quota"):
+            if wf.status in ("cancelled", "awaiting_quota_decision", "waiting_for_quota", "awaiting_external_handoff"):
                 return wf
 
             step_map = {s["id"]: s for s in wf.steps}
@@ -1407,7 +1553,7 @@ class WorkflowEngine:
                 if all(step_map.get(d, {}).get("status") == "completed" for d in (s.get("depends_on") or []))
             ]
             if not ready:
-                if any(s.get("status") == "quota_paused" for s in wf.steps):
+                if any(s.get("status") in ("quota_paused", "awaiting_handoff") for s in wf.steps):
                     return self.wf_store.load(wf.workflow_id)
                 wf.status = "failed"
                 wf.error = "检测到循环依赖或无法满足的步骤依赖关系，已停止执行。"
@@ -1425,8 +1571,8 @@ class WorkflowEngine:
                         fut.result()
 
         wf = self.wf_store.load(wf.workflow_id)
-        if wf.status not in ("cancelled", "awaiting_quota_decision", "waiting_for_quota"):
-            if any(s.get("status") == "quota_paused" for s in wf.steps):
+        if wf.status not in ("cancelled", "awaiting_quota_decision", "waiting_for_quota", "awaiting_external_handoff"):
+            if any(s.get("status") in ("quota_paused", "awaiting_handoff") for s in wf.steps):
                 return wf
             any_failed = any(s.get("status") in ("failed", "skipped") for s in wf.steps)
             wf.status = "failed" if any_failed else "completed"
@@ -1436,7 +1582,13 @@ class WorkflowEngine:
     def _finalize(self, wf: WorkflowState, start_perf: float) -> WorkflowState:
         final_status = wf.status
         wf = self.wf_store.load(wf.workflow_id)
-        if final_status in ("completed", "failed", "cancelled", "awaiting_quota_decision"):
+        if final_status in (
+            "completed",
+            "failed",
+            "cancelled",
+            "awaiting_quota_decision",
+            "awaiting_external_handoff",
+        ):
             wf.status = final_status
         wf.worker_pid = None
         wf.duration_ms = int((time.perf_counter() - start_perf) * 1000)

@@ -188,6 +188,49 @@
     padding: 5px 8px;
     font-size: 11.5px;
   }
+  .handoff-card {
+    border: 2px solid #10b981;
+    background: rgba(16, 185, 129, 0.1);
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+  }
+  .handoff-card h3 { margin: 0 0 8px; font-size: 14px; color: #6ee7b7; }
+  .handoff-textarea {
+    width: 100%;
+    min-height: 74px;
+    margin-top: 8px;
+    background: rgba(0, 0, 0, 0.32);
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    border-radius: 6px;
+    padding: 7px 9px;
+    font-size: 12px;
+    font-family: inherit;
+    resize: vertical;
+  }
+  .quota-mini-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    background: rgba(56, 189, 248, 0.12);
+    color: #bae6fd;
+  }
+  .quota-mini-pill.low {
+    border-color: rgba(245, 158, 11, 0.65);
+    background: rgba(245, 158, 11, 0.16);
+    color: #fde68a;
+  }
+  .quota-mini-pill.zero {
+    border-color: rgba(239, 68, 68, 0.7);
+    background: rgba(239, 68, 68, 0.18);
+    color: #fecaca;
+  }
   .brand {
     display: flex;
     align-items: center;
@@ -280,6 +323,7 @@
   .agent-badge.claude { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
   .agent-badge.kimi { background: rgba(236, 72, 153, 0.2); color: #f472b6; }
   .agent-badge.gemini { background: rgba(168, 85, 247, 0.2); color: #c084fc; }
+  .agent-badge.gemini_app { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; }
   .status-badge {
     font-size: 10px;
     font-weight: 700;
@@ -291,6 +335,7 @@
   .status-badge.completed { background: rgba(16, 185, 129, 0.2); color: #34d399; }
   .status-badge.failed, .status-badge.timeout { background: rgba(239, 68, 68, 0.2); color: #f87171; }
   .status-badge.awaiting_quota_decision, .status-badge.quota_paused { background: rgba(245, 158, 11, 0.24); color: #fcd34d; }
+  .status-badge.awaiting_external_handoff, .status-badge.awaiting_handoff { background: rgba(16, 185, 129, 0.24); color: #6ee7b7; }
   .status-badge.waiting_for_quota { background: rgba(56, 189, 248, 0.24); color: #7dd3fc; }
   .status-badge.cancelled { background: rgba(148, 163, 184, 0.2); color: #94a3b8; }
   .task-snippet {
@@ -463,6 +508,7 @@
   .step-card.completed { border-left-color: #10b981; }
   .step-card.failed { border-left-color: #ef4444; }
   .step-card.quota_paused { border-left-color: #f59e0b; background: rgba(245, 158, 11, 0.08); }
+  .step-card.awaiting_handoff { border-left-color: #10b981; background: rgba(16, 185, 129, 0.08); }
   .step-card.skipped { border-left-color: #94a3b8; opacity: 0.75; }
   .wf-log-list { font-family: var(--mono); font-size: 11px; max-height: 150px; overflow-y: auto; background: rgba(0,0,0,0.25); border-radius: 6px; padding: 8px; }
   .row-between { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
@@ -483,13 +529,14 @@
     </div>
     <div class="health-pills" id="health-bar"></div>
     <div class="topbar-right">
+      <div class="quota-topbar-group" id="live-quota-pills"></div>
       <div class="quota-topbar-group" id="quota-countdown-bar"></div>
       <button class="autopilot-toggle on" id="autopilot-toggle-btn" role="switch" aria-checked="true" title="固定开关：点击即可开启或关闭 Host Autopilot 自动规划协同模式">
         <span class="toggle-track"><span class="toggle-thumb"></span></span>
         <span id="autopilot-toggle-label">🤖 启用 Host Autopilot 模式：开</span>
       </button>
-      <button class="btn autopilot" id="open-autopilot-btn" title="新建自动规划：Codex规划+深度研究+最难编程，常规编程灵活分给反重力Gemini/Kimi/Cursor，网页搜索与文本归Gemini">🚀 新建自动规划</button>
-      <button class="btn gemini-desk" id="open-gemini-desk-btn" style="display:none" title="启动本机 Gemini 桌面版应用">✨ Gemini 桌面版</button>
+      <button class="btn autopilot" id="open-autopilot-btn" title="新建自动规划：Codex规划+深度研究+最难编程，常规编程灵活分给反重力Gemini/应用端Task/Kimi/Cursor，网页搜索与文本归Gemini">🚀 新建自动规划</button>
+      <button class="btn gemini-desk" id="open-gemini-desk-btn" style="display:none" title="手动打开本机 Gemini 桌面版应用">✨ Gemini 应用</button>
       <button class="btn primary" id="open-dispatch-btn">+ 派发单任务</button>
     </div>
   </div>
@@ -568,7 +615,7 @@
       <button class="btn" id="close-ap-modal-btn">✕</button>
     </div>
     <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:10px;line-height:1.5">
-      <strong>Codex</strong> 负责任务大纲规划、<strong>🔬 深度研究</strong>与<strong>🔥 最难核心编程</strong>；常规编程灵活分配给 <strong>反重力 Gemini / Kimi / Cursor</strong>（及自定义 Agent），<strong>🌐 网页搜索/常规文本</strong>交给 <strong>Gemini</strong>。若任一 Agent 额度为 0，会自动暂停并显示恢复倒计时供你选择「继续等待」或「切换 Agent」。
+      <strong>Codex</strong> 负责任务大纲规划、<strong>🔬 深度研究</strong>与<strong>🔥 最难核心编程</strong>；常规编程灵活分配给 <strong>反重力 Gemini / Gemini 应用端(Task 远程沙箱) / Kimi / Cursor</strong>（及自定义 Agent），<strong>🌐 网页搜索/常规文本</strong>交给 <strong>Gemini</strong>。应用端 Task 交接默认后台待命不弹窗；额度为 0 时自动暂停并显示恢复倒计时。
     </div>
     <div class="form-row">
       <label>任务标题（可选）</label>
@@ -582,8 +629,9 @@
       <div class="form-row" style="flex:1">
         <label>常规编程分配</label>
         <select id="ap-coding">
-          <option value="auto" selected>灵活自动（反重力Gemini/Kimi/Cursor，最难归Codex）</option>
-          <option value="gemini">固定 反重力 Gemini</option>
+          <option value="auto" selected>灵活自动（反重力Gemini/应用端Task/Kimi/Cursor，最难归Codex）</option>
+          <option value="gemini">固定 反重力 Gemini (CLI)</option>
+          <option value="gemini_app">固定 Gemini 应用端（Task 远程电脑编程与验证·后台交接）</option>
           <option value="kimi">固定 Kimi Code</option>
           <option value="cursor">固定 Cursor</option>
           <option value="codex">全部用 Codex</option>
@@ -641,7 +689,7 @@
     const saved = disclosureStates.get(key) || [];
     container.querySelectorAll("details").forEach((detail, index) => { detail.open = !!saved[index]; });
   }
-  const statusZh = (status) => ({pending:"等待启动",running:"正在执行",completed:"已完成",failed:"执行失败",timeout:"执行超时",cancelled:"已取消",quota_paused:"额度耗尽暂停"}[status] || "状态未知");
+  const statusZh = (status) => ({pending:"等待启动",running:"正在执行",completed:"已完成",failed:"执行失败",timeout:"执行超时",cancelled:"已取消",quota_paused:"额度耗尽暂停",awaiting_handoff:"等待应用端回传"}[status] || "状态未知");
   const sandboxZh = (mode) => ({
     "read-only":"🔒 只读安全模式：仅允许查看与分析代码，禁止修改任何文件",
     "workspace-write":"✍️ 工作区读写模式：允许在项目目录内修改代码并执行测试",
@@ -837,8 +885,12 @@
     selectedWorkflow: null,
     workflows: [],
     routing: { planner: "codex", deep_research: "codex", coding_hard: "codex", coding: "auto", web_search: "gemini", text: "gemini" },
-    hostSettings: { autopilot_enabled: true, quota_policy: "ask", probe_interval_sec: 300 },
+    hostSettings: { autopilot_enabled: true, quota_policy: "ask", probe_interval_sec: 300, compact_sidebar: true },
     quotaStates: {},
+    liveQuotas: {},
+    handoffDraft: "",
+    selectedBackupAgent: null,
+    selectedFallbackAgent: null,
     geminiDesktopAvailable: false,
     events: [],
     diff: "",
@@ -882,7 +934,49 @@
     });
   }
 
+  async function copyToClipboard(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function renderLiveQuotaPills() {
+    const el = document.getElementById("live-quota-pills");
+    if (!el) return;
+    const cx = state.liveQuotas?.codex;
+    if (!cx || !cx.has_telemetry) {
+      el.innerHTML = "";
+      return;
+    }
+    const p = cx.primary;
+    const s = cx.secondary;
+    const pPct = p ? (p.expired ? 100 : Math.round(p.remaining_percent)) : null;
+    const sPct = s ? (s.expired ? 100 : Math.round(s.remaining_percent)) : null;
+    const cls = pPct === 0 ? "zero" : (pPct !== null && pPct <= 20 ? "low" : "");
+    const pCd = p && !p.expired && typeof p.resets_at_epoch === "number"
+      ? `(<span class="live-cd" data-epoch="${p.resets_at_epoch}">${esc(formatCountdownZh(calcRemainingSec(p.resets_at_epoch)))}</span>)`
+      : (p?.expired ? "(已重置)" : "");
+    el.innerHTML = `<span class="quota-mini-pill ${cls}" title="Codex 本地真实剩余额度（5小时窗口 / 7天窗口）">📊 Codex 5h:${pPct ?? "-"}% ${pCd} · 7d:${sPct ?? "-"}%</span>`;
+  }
+
   function renderTopbarControls() {
+    renderLiveQuotaPills();
     const enabled = state.hostSettings?.autopilot_enabled !== false;
     const toggleBtn = document.getElementById("autopilot-toggle-btn");
     const toggleLbl = document.getElementById("autopilot-toggle-label");
@@ -1040,6 +1134,7 @@
     if (snap.routing) state.routing = snap.routing;
     if (snap.hostSettings) state.hostSettings = snap.hostSettings;
     if (snap.quotaStates && typeof snap.quotaStates === "object") state.quotaStates = snap.quotaStates;
+    if (snap.liveQuotas && typeof snap.liveQuotas === "object") state.liveQuotas = snap.liveQuotas;
     if (typeof snap.geminiDesktopAvailable === "boolean") {
       state.geminiDesktopAvailable = snap.geminiDesktopAvailable;
     }
@@ -1205,6 +1300,7 @@
       awaiting_approval: "大纲就绪 · 等待批准",
       awaiting_quota_decision: "⚠️ 额度为 0 · 等待你选择",
       waiting_for_quota: "⏳ 等待额度恢复中（恢复后自动续跑）",
+      awaiting_external_handoff: "✨ 等待 Gemini 应用端回传（后台待命）",
       running: "Host 全自动执行中",
       completed: "全流程已完成",
       failed: "部分步骤失败",
@@ -1271,10 +1367,41 @@
     `;
   }
 
+  function renderHandoffCard(wf) {
+    if (!wf || !wf.external_handoff || wf.status !== "awaiting_external_handoff") return "";
+    const eh = wf.external_handoff;
+    const fallbacks = Array.isArray(eh.available_local_fallbacks) && eh.available_local_fallbacks.length
+      ? eh.available_local_fallbacks
+      : ["gemini", "kimi", "cursor"];
+    const pref = (state.selectedFallbackAgent && fallbacks.includes(state.selectedFallbackAgent))
+      ? state.selectedFallbackAgent
+      : fallbacks[0];
+    const fbOpts = fallbacks.map((ag) => `<option value="${esc(ag)}" ${ag === pref ? "selected" : ""}>${esc(ag)}</option>`).join("");
+    return `
+      <div class="handoff-card">
+        <h3>✨ Gemini 应用端（Task 远程电脑模式）后台交接</h3>
+        <div class="zh-text" style="font-size:12px">
+          <div><strong>待执行步骤：</strong>[${esc(eh.step_id || "")}] ${esc(eh.step_title || "")}</div>
+          <div style="color:var(--text-secondary);margin-top:2px">已按你的偏好在后台静默就绪（未自动弹出窗口）。复制下方指令到 Gemini 应用端 Task 模式完成远程编程与验证后，把结果贴回此处即可自动续跑后续步骤。</div>
+        </div>
+        <div class="quota-action-row">
+          <button class="btn gemini-desk" id="handoff-copy-btn">📋 复制 Task 指令</button>
+          ${state.geminiDesktopAvailable ? `<button class="btn" id="handoff-manual-open-btn" title="仅在你手动点击时打开 Gemini 桌面端">✨ 手动打开 Gemini</button>` : ""}
+        </div>
+        <textarea class="handoff-textarea" id="handoff-result-input" placeholder="把 Gemini 应用端 Task 模式远程编程与验证后的代码/结论粘贴到这里...">${esc(state.handoffDraft || "")}</textarea>
+        <div class="quota-action-row">
+          <button class="btn primary" id="handoff-submit-btn">✅ 提交回传并自动续跑</button>
+          <select class="quota-select" id="handoff-fallback-select">${fbOpts}</select>
+          <button class="btn" id="handoff-fallback-btn">🔀 改用本地 CLI 执行</button>
+        </div>
+      </div>
+    `;
+  }
+
   function renderAutopilotTab(view) {
     const r = state.routing || {};
     const wf = state.selectedWorkflow;
-    const normalLabel = (r.coding || "auto") === "auto" ? "灵活(反重力Gemini/kimi/cursor)" : r.coding;
+    const normalLabel = (r.coding || "auto") === "auto" ? "灵活(反重力Gemini/应用端Task/kimi/cursor)" : r.coding;
     const routingHtml = `
       <div class="routing-bar">
         <strong>🤖 当前灵活分工策略：</strong>
@@ -1335,6 +1462,7 @@
       ${routingHtml}
       ${wfListHtml}
       ${renderQuotaCard(wf)}
+      ${renderHandoffCard(wf)}
       <div class="card zh-card">
         <div class="row-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
           <div>
@@ -1409,10 +1537,65 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
         if (res?.structuredContent) updateFromSnapshot(res.structuredContent);
       });
     }
+    const copyBtn = view.querySelector("#handoff-copy-btn");
+    if (copyBtn && wf.external_handoff) {
+      copyBtn.addEventListener("click", async () => {
+        const ok = await copyToClipboard(wf.external_handoff.prompt_text || "");
+        state.noticeError = !ok;
+        state.notice = ok ? "已复制 Gemini 应用端 Task 指令到剪贴板！" : "复制失败，请从指令文件读取。";
+        renderAll();
+      });
+    }
+    const openGemBtn = view.querySelector("#handoff-manual-open-btn");
+    if (openGemBtn) {
+      openGemBtn.addEventListener("click", async () => {
+        const res = await sendRpc("tools/call", { name: "open_gemini_desktop", arguments: {} });
+        state.noticeError = !res?.structuredContent?.ok;
+        state.notice = res?.structuredContent?.message || "已手动打开 Gemini 应用端";
+        renderAll();
+      });
+    }
+    const resInput = view.querySelector("#handoff-result-input");
+    if (resInput) {
+      resInput.addEventListener("input", () => {
+        state.handoffDraft = resInput.value;
+      });
+    }
+    const submitHandoffBtn = view.querySelector("#handoff-submit-btn");
+    if (submitHandoffBtn) {
+      submitHandoffBtn.addEventListener("click", async () => {
+        const result_text = (resInput ? resInput.value : state.handoffDraft || "").trim();
+        state.handoffDraft = "";
+        const res = await sendRpc("tools/call", {
+          name: "control_auto_workflow",
+          arguments: { action: "complete_handoff", workflow_id: wf.workflow_id, result_text, wait_sec: 1.0 },
+        });
+        if (res?.structuredContent) updateFromSnapshot(res.structuredContent);
+      });
+    }
+    const fbSel = view.querySelector("#handoff-fallback-select");
+    if (fbSel) {
+      fbSel.addEventListener("change", () => {
+        state.selectedFallbackAgent = fbSel.value;
+      });
+    }
+    const fbBtn = view.querySelector("#handoff-fallback-btn");
+    if (fbBtn) {
+      fbBtn.addEventListener("click", async () => {
+        const target_agent = fbSel ? fbSel.value : undefined;
+        state.selectedFallbackAgent = null;
+        const res = await sendRpc("tools/call", {
+          name: "control_auto_workflow",
+          arguments: { action: "fallback_handoff", workflow_id: wf.workflow_id, target_agent, wait_sec: 1.0 },
+        });
+        if (res?.structuredContent) updateFromSnapshot(res.structuredContent);
+      });
+    }
   }
 
   function renderActiveTab() {
-    if (document.activeElement && document.activeElement.id === "quota-switch-select") {
+    const ae = document.activeElement;
+    if (ae && ["quota-switch-select", "handoff-result-input", "handoff-fallback-select"].includes(ae.id)) {
       return;
     }
     const view = document.getElementById("tab-view");

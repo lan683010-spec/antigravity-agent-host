@@ -127,7 +127,7 @@ function getHealthStatus(force = false) {
     execFile(
       'python',
       ['-m', 'agentctl', 'doctor', '--include-mock', '--json'],
-      { cwd: PLUGIN_ROOT, encoding: 'utf-8', timeout: 12000 },
+      { cwd: PLUGIN_ROOT, encoding: 'utf-8', timeout: 12000, windowsHide: true },
       (err, stdout) => {
         try {
           const parsed = JSON.parse(stdout || '[]');
@@ -142,12 +142,37 @@ function getHealthStatus(force = false) {
   });
 }
 
+let cachedLiveQuotas = { at: 0, data: null };
+function getLiveQuotas(force = false) {
+  const now = Date.now();
+  if (!force && cachedLiveQuotas.data && now - cachedLiveQuotas.at < 8000) {
+    return Promise.resolve(cachedLiveQuotas.data);
+  }
+  return new Promise((resolvePromise) => {
+    execFile(
+      'python',
+      ['-m', 'agentctl', 'quota', 'live', '--json'],
+      { cwd: PLUGIN_ROOT, encoding: 'utf-8', timeout: 10000, windowsHide: true },
+      (err, stdout) => {
+        try {
+          const parsed = JSON.parse(stdout || '{}');
+          if (parsed && typeof parsed === 'object' && parsed.codex) {
+            cachedLiveQuotas = { at: Date.now(), data: parsed };
+            return resolvePromise(parsed);
+          }
+        } catch {}
+        resolvePromise(cachedLiveQuotas.data || {});
+      }
+    );
+  });
+}
+
 function runAgentctl(args) {
   return new Promise((resolvePromise, rejectPromise) => {
     execFile(
       'python',
       ['-m', 'agentctl', ...args],
-      { cwd: PLUGIN_ROOT, encoding: 'utf-8', timeout: 25000 },
+      { cwd: PLUGIN_ROOT, encoding: 'utf-8', timeout: 25000, windowsHide: true },
       (err, stdout, stderr) => {
         if (err) return rejectPromise(new Error(stderr || err.message));
         try {
@@ -219,6 +244,7 @@ function readHostSettings() {
     autopilot_enabled: true,
     quota_policy: 'ask',
     probe_interval_sec: 300,
+    compact_sidebar: true,
   };
   const cfgPath = join(PLUGIN_ROOT, 'host_settings.json');
   if (existsSync(cfgPath)) {
@@ -232,6 +258,8 @@ function readHostSettings() {
             ? data.quota_policy
             : 'ask',
           probe_interval_sec: Math.max(30, Number(data.probe_interval_sec || 300)),
+          compact_sidebar:
+            typeof data.compact_sidebar === 'boolean' ? data.compact_sidebar : true,
         };
       }
     } catch {}
@@ -285,7 +313,10 @@ app.api('/api/state', async (data) => {
   const selectedId = data.taskId || (tasks[0]?.task_id ?? null);
   const selectedWorkflowId = data.workflowId || (workflows[0]?.workflow_id ?? null);
   const detail = selectedId ? readTaskDetail(selectedId) : null;
-  const health = await getHealthStatus(data.refreshHealth === '1');
+  const [health, liveQuotas] = await Promise.all([
+    getHealthStatus(data.refreshHealth === '1'),
+    getLiveQuotas(data.refreshQuotas === '1' || data.refreshHealth === '1'),
+  ]);
   return {
     selectedTaskId: selectedId,
     selectedTask: detail?.meta || null,
@@ -299,6 +330,7 @@ app.api('/api/state', async (data) => {
     routing: readRoleRouting(),
     hostSettings: readHostSettings(),
     quotaStates: readQuotaStates(),
+    liveQuotas,
     geminiDesktopAvailable: Boolean(findGeminiDesktopExe()),
     health,
   };
@@ -308,6 +340,9 @@ app.api('/api/settings', async (data) => {
   const args = ['settings', 'set', '--json'];
   if (typeof data.autopilot_enabled === 'boolean') {
     args.push('--autopilot', data.autopilot_enabled ? 'on' : 'off');
+  }
+  if (typeof data.compact_sidebar === 'boolean') {
+    args.push('--compact', data.compact_sidebar ? 'on' : 'off');
   }
   if (data.quota_policy && ['ask', 'wait', 'switch'].includes(String(data.quota_policy))) {
     args.push('--quota-policy', String(data.quota_policy));
@@ -325,7 +360,8 @@ app.api('/api/quota-clear', async (data) => {
     args.push('--agent', data.agent.trim());
   }
   const quotaStates = await runAgentctl(args);
-  return { quotaStates };
+  const liveQuotas = await getLiveQuotas(true);
+  return { quotaStates, liveQuotas };
 }, 'POST');
 
 app.api('/api/autopilot', async (data) => {
@@ -373,6 +409,10 @@ app.api('/api/workflow-action', async (data) => {
     'wait-quota': 'wait-quota',
     switch_agent: 'switch-agent',
     'switch-agent': 'switch-agent',
+    complete_handoff: 'complete-handoff',
+    'complete-handoff': 'complete-handoff',
+    fallback_handoff: 'fallback-handoff',
+    'fallback-handoff': 'fallback-handoff',
   };
   const action = actionMap[rawAction];
   const workflowId = String(data.workflowId || '').trim();
@@ -380,8 +420,11 @@ app.api('/api/workflow-action', async (data) => {
     throw new Error('无效的工作流操作或 workflowId');
   }
   const args = ['workflow', action, workflowId, '--wait', '1.0', '--json'];
-  if (action === 'switch-agent' && data.targetAgent) {
+  if ((action === 'switch-agent' || action === 'fallback-handoff') && data.targetAgent) {
     args.push('--agent', String(data.targetAgent).trim());
+  }
+  if (action === 'complete-handoff') {
+    args.push('--result', String(data.resultText || ''));
   }
   if (existsSync(DEFAULT_WS_RUNS)) args.unshift('--runs-dir', DEFAULT_WS_RUNS);
   const result = await runAgentctl(args);
@@ -390,6 +433,7 @@ app.api('/api/workflow-action', async (data) => {
     workflows: listAllWorkflows(20),
     hostSettings: readHostSettings(),
     quotaStates: readQuotaStates(),
+    liveQuotas: await getLiveQuotas(true),
   };
 }, 'POST');
 

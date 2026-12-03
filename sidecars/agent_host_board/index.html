@@ -181,6 +181,125 @@
     padding: 5px 8px;
     font-size: 11.5px;
   }
+  .handoff-card {
+    border: 2px solid #10b981;
+    background: rgba(16, 185, 129, 0.1);
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+  }
+  .handoff-card h3 { margin: 0 0 8px; font-size: 14px; color: #6ee7b7; }
+  .handoff-textarea {
+    width: 100%;
+    min-height: 74px;
+    margin-top: 8px;
+    background: rgba(0, 0, 0, 0.32);
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    border-radius: 6px;
+    padding: 7px 9px;
+    font-size: 12px;
+    font-family: inherit;
+    resize: vertical;
+  }
+  .quota-mini-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    background: rgba(56, 189, 248, 0.12);
+    color: #bae6fd;
+  }
+  .quota-mini-pill.low {
+    border-color: rgba(245, 158, 11, 0.65);
+    background: rgba(245, 158, 11, 0.16);
+    color: #fde68a;
+  }
+  .quota-mini-pill.zero {
+    border-color: rgba(239, 68, 68, 0.7);
+    background: rgba(239, 68, 68, 0.18);
+    color: #fecaca;
+  }
+  /* Compact right-sidebar dock mode (sits right beside chat box) */
+  #compact-dock {
+    display: none;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px 12px;
+    height: 100vh;
+    overflow-y: auto;
+    background: var(--bg-primary);
+  }
+  body.compact-mode #compact-dock { display: flex; }
+  body.compact-mode .topbar,
+  body.compact-mode .layout { display: none; }
+  .dock-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .dock-card {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 9px;
+    padding: 10px 11px;
+  }
+  .dock-toggle-btn {
+    width: 100%;
+    justify-content: space-between;
+    padding: 8px 11px;
+    border-radius: 8px;
+    font-size: 12.5px;
+  }
+  .q-meter {
+    margin-top: 7px;
+  }
+  .q-meter-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    margin-bottom: 3px;
+    gap: 6px;
+  }
+  .q-bar-bg {
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.22);
+    overflow: hidden;
+  }
+  .q-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: #10b981;
+    transition: width 0.25s ease;
+  }
+  .q-bar-fill.warn { background: #f59e0b; }
+  .q-bar-fill.zero { background: #ef4444; }
+  .agent-quota-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .aq-tile {
+    background: rgba(0, 0, 0, 0.22);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 5px 7px;
+    font-size: 10.5px;
+  }
+  .aq-tile.zero {
+    border-color: rgba(239, 68, 68, 0.6);
+    background: rgba(239, 68, 68, 0.12);
+  }
+  .aq-name { font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
+  .aq-sub { color: var(--text-secondary); margin-top: 2px; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .brand {
     display: flex;
     align-items: center;
@@ -301,10 +420,12 @@
   .badge.claude { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
   .badge.kimi { background: rgba(236, 72, 153, 0.2); color: #f472b6; }
   .badge.gemini { background: rgba(168, 85, 247, 0.2); color: #c084fc; }
+  .badge.gemini_app { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; }
   .badge.running { background: rgba(56, 189, 248, 0.22); color: #38bdf8; }
   .badge.completed { background: rgba(16, 185, 129, 0.22); color: #34d399; }
   .badge.failed, .badge.timeout { background: rgba(239, 68, 68, 0.22); color: #f87171; }
   .badge.awaiting_quota_decision, .badge.quota_paused { background: rgba(245, 158, 11, 0.24); color: #fcd34d; }
+  .badge.awaiting_external_handoff, .badge.awaiting_handoff { background: rgba(16, 185, 129, 0.24); color: #6ee7b7; }
   .badge.waiting_for_quota { background: rgba(56, 189, 248, 0.24); color: #7dd3fc; }
   .badge.cancelled { background: rgba(148, 163, 184, 0.2); color: #94a3b8; }
   .task-title {
@@ -499,11 +620,46 @@
   .step-card.completed { border-left-color: #10b981; }
   .step-card.failed { border-left-color: #ef4444; }
   .step-card.quota_paused { border-left-color: #f59e0b; background: rgba(245, 158, 11, 0.08); }
+  .step-card.awaiting_handoff { border-left-color: #10b981; background: rgba(16, 185, 129, 0.08); }
   .step-card.skipped { border-left-color: #94a3b8; opacity: 0.75; }
   .wf-log-list { font-family: var(--mono); font-size: 11px; max-height: 150px; overflow-y: auto; background: rgba(0,0,0,0.25); border-radius: 6px; padding: 8px; }
 </style>
 </head>
-<body>
+<body class="compact-mode">
+  <div id="compact-dock">
+    <div class="dock-header">
+      <div class="brand" style="font-size:13px">
+        <span class="pulse" id="dock-pulse-dot"></span>
+        <span>Agent Host</span>
+        <span id="dock-status-badge" style="font-size:10.5px;font-weight:400;color:var(--text-secondary)">就绪</span>
+      </div>
+      <div style="display:flex;gap:5px;align-items:center">
+        <button class="btn" id="dock-refresh-btn" style="padding:3px 7px;font-size:11px" title="刷新额度与状态">↻</button>
+        <button class="btn" id="dock-expand-btn" style="padding:3px 8px;font-size:11px" title="展开完整控制台">展开控制台 ▾</button>
+      </div>
+    </div>
+
+    <div class="dock-card">
+      <button class="autopilot-toggle dock-toggle-btn on" id="dock-autopilot-toggle-btn" role="switch" aria-checked="true" title="点击开启或关闭 Host Autopilot 自动规划协同模式">
+        <span id="dock-autopilot-label">🤖 启用 Host Autopilot 模式：开</span>
+        <span class="toggle-track"><span class="toggle-thumb"></span></span>
+      </button>
+      <div style="font-size:10.5px;color:var(--text-secondary);margin-top:6px;line-height:1.45">
+        <strong>Codex</strong>：规划 / 深度研究 / 最难编程 · <strong>常规</strong>：反重力Gemini / 应用端Task / Kimi / Cursor · <strong>Gemini</strong>：搜索/文本
+      </div>
+    </div>
+
+    <div class="dock-card" id="dock-quota-card"></div>
+
+    <div id="dock-workflow-area"></div>
+
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+      <button class="btn autopilot" id="dock-new-ap-btn" style="flex:1">🚀 新建自动规划</button>
+      <button class="btn primary" id="dock-new-task-btn">+ 单任务</button>
+    </div>
+    <div id="dock-notice" class="task-notice" role="status" aria-live="polite"></div>
+  </div>
+
   <div class="topbar">
     <div class="brand">
       <span class="pulse" id="pulse-dot"></span>
@@ -512,13 +668,15 @@
     </div>
     <div class="health-bar" id="health-bar"></div>
     <div class="topbar-right">
+      <div class="quota-topbar-group" id="live-quota-pills"></div>
       <div class="quota-topbar-group" id="quota-countdown-bar"></div>
       <button class="autopilot-toggle on" id="autopilot-toggle-btn" role="switch" aria-checked="true" title="固定开关：点击即可开启或关闭 Host Autopilot 自动规划协同模式">
         <span class="toggle-track"><span class="toggle-thumb"></span></span>
         <span id="autopilot-toggle-label">🤖 启用 Host Autopilot 模式：开</span>
       </button>
-      <button class="btn autopilot" id="open-autopilot-btn" title="新建自动规划：Codex规划+深度研究+最难编程，常规编程灵活分给反重力Gemini/Kimi/Cursor，网页搜索与文本归Gemini">🚀 新建自动规划</button>
-      <button class="btn gemini-desk" id="open-gemini-desk-btn" style="display:none" title="启动本机 Gemini 桌面版应用">✨ Gemini 桌面版</button>
+      <button class="btn" id="compact-mode-btn" title="收起为紧贴对话框右侧的精简贴边视图">📌 精简贴边</button>
+      <button class="btn autopilot" id="open-autopilot-btn" title="新建自动规划：Codex规划+深度研究+最难编程，常规编程灵活分给反重力Gemini/应用端Task/Kimi/Cursor，网页搜索与文本归Gemini">🚀 新建自动规划</button>
+      <button class="btn gemini-desk" id="open-gemini-desk-btn" style="display:none" title="手动打开本机 Gemini 桌面版应用">✨ Gemini 应用</button>
       <button class="btn primary" id="open-dispatch-btn">+ 派发单任务</button>
     </div>
   </div>
@@ -607,7 +765,7 @@
         <button class="btn" id="close-ap-modal-btn">✕</button>
       </div>
       <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:10px;line-height:1.5">
-        <strong>Codex</strong> 负责任务大纲规划、<strong>🔬 深度研究</strong>与<strong>🔥 最难核心编程</strong>；常规编程灵活分配给 <strong>反重力 Gemini / Kimi / Cursor</strong>（及自定义 Agent），<strong>🌐 网页搜索/常规文本</strong>分配给 <strong>Gemini</strong>。若任一 Agent 额度为 0，会自动暂停并展示恢复倒计时供你选择「继续等待」或「切换 Agent」。
+        <strong>Codex</strong> 负责任务大纲规划、<strong>🔬 深度研究</strong>与<strong>🔥 最难核心编程</strong>；常规编程灵活分配给 <strong>反重力 Gemini / Gemini 应用端(Task 远程沙箱) / Kimi / Cursor</strong>（及自定义 Agent），<strong>🌐 网页搜索/常规文本</strong>分配给 <strong>Gemini</strong>。应用端 Task 交接默认后台待命、不自动弹窗；额度为 0 时自动暂停并展示恢复倒计时。
       </div>
       <div class="form-row">
         <label>任务标题（可选）</label>
@@ -621,8 +779,9 @@
         <div class="form-row" style="flex:1">
           <label>常规编程分配（最难默认归 Codex）</label>
           <select id="ap-coding">
-            <option value="auto" selected>灵活自动（反重力Gemini/Kimi/Cursor，最难归Codex）</option>
-            <option value="gemini">固定 反重力 Gemini</option>
+            <option value="auto" selected>灵活自动（反重力Gemini/应用端Task/Kimi/Cursor，最难归Codex）</option>
+            <option value="gemini">固定 反重力 Gemini (CLI)</option>
+            <option value="gemini_app">固定 Gemini 应用端（Task 远程电脑编程与验证·后台交接）</option>
             <option value="kimi">固定 Kimi Code</option>
             <option value="cursor">固定 Cursor</option>
             <option value="codex">全部用 Codex</option>
@@ -681,7 +840,7 @@
     const saved = disclosureStates.get(key) || [];
     container.querySelectorAll("details").forEach((detail, index) => { detail.open = !!saved[index]; });
   }
-  const statusZh = (status) => ({pending:"等待启动",running:"正在执行",completed:"已完成",failed:"执行失败",timeout:"执行超时",cancelled:"已取消",quota_paused:"额度耗尽暂停"}[status] || "状态未知");
+  const statusZh = (status) => ({pending:"等待启动",running:"正在执行",completed:"已完成",failed:"执行失败",timeout:"执行超时",cancelled:"已取消",quota_paused:"额度耗尽暂停",awaiting_handoff:"等待应用端回传"}[status] || "状态未知");
   const sandboxZh = (mode) => ({
     "read-only":"🔒 只读安全模式：仅允许查看与分析代码，禁止修改任何文件",
     "workspace-write":"✍️ 工作区读写模式：允许在项目目录内修改代码并执行测试",
@@ -877,8 +1036,12 @@
     selectedWorkflow: null,
     workflows: [],
     routing: { planner: "codex", deep_research: "codex", coding_hard: "codex", coding: "auto", web_search: "gemini", text: "gemini" },
-    hostSettings: { autopilot_enabled: true, quota_policy: "ask", probe_interval_sec: 300 },
+    hostSettings: { autopilot_enabled: true, quota_policy: "ask", probe_interval_sec: 300, compact_sidebar: true },
     quotaStates: {},
+    liveQuotas: {},
+    handoffDraft: "",
+    selectedBackupAgent: null,
+    selectedFallbackAgent: null,
     geminiDesktopAvailable: false,
     events: [],
     diff: "",
@@ -893,6 +1056,35 @@
     filterAgent: "all",
     activeTab: "autopilot",
   };
+
+  async function copyToClipboard(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function formatTokensShort(n) {
+    if (typeof n !== "number" || !Number.isFinite(n)) return "";
+    if (n >= 1000000) return (n / 1000000).toFixed(1) + "M tok";
+    if (n >= 1000) return (n / 1000).toFixed(1) + "k tok";
+    return n + " tok";
+  }
 
   function formatCountdownZh(sec) {
     if (sec == null || Number.isNaN(Number(sec))) return "未返回精确时间（定时检测）";
@@ -921,7 +1113,184 @@
     });
   }
 
+  function renderLiveQuotaPills() {
+    const el = document.getElementById("live-quota-pills");
+    if (!el) return;
+    const cx = state.liveQuotas?.codex;
+    if (!cx || !cx.has_telemetry) {
+      el.innerHTML = "";
+      return;
+    }
+    const p = cx.primary;
+    const s = cx.secondary;
+    const pPct = p ? (p.expired ? 100 : Math.round(p.remaining_percent)) : null;
+    const sPct = s ? (s.expired ? 100 : Math.round(s.remaining_percent)) : null;
+    const cls = pPct === 0 ? "zero" : (pPct !== null && pPct <= 20 ? "low" : "");
+    const pCd = p && !p.expired && typeof p.resets_at_epoch === "number"
+      ? `(<span class="live-cd" data-epoch="${p.resets_at_epoch}">${esc(formatCountdownZh(calcRemainingSec(p.resets_at_epoch)))}</span>)`
+      : (p?.expired ? "(已重置)" : "");
+    el.innerHTML = `<span class="quota-mini-pill ${cls}" title="Codex 本地真实剩余额度（5小时窗口 / 7天窗口）">📊 Codex 5h:${pPct ?? "-"}% ${pCd} · 7d:${sPct ?? "-"}%</span>`;
+  }
+
+  function renderCompactDock() {
+    const compact = state.hostSettings?.compact_sidebar !== false;
+    document.body.classList.toggle("compact-mode", compact);
+
+    const enabled = state.hostSettings?.autopilot_enabled !== false;
+    const dBtn = document.getElementById("dock-autopilot-toggle-btn");
+    const dLbl = document.getElementById("dock-autopilot-label");
+    if (dBtn && dLbl) {
+      dBtn.classList.toggle("on", enabled);
+      dBtn.setAttribute("aria-checked", String(enabled));
+      dLbl.textContent = enabled ? "🤖 启用 Host Autopilot 模式：开" : "🤖 启用 Host Autopilot 模式：关";
+    }
+
+    const activeTasks = state.tasks.filter((x) => x.status === "running").length;
+    const activeWfs = (state.workflows || []).filter((w) =>
+      ["planning", "running", "waiting_for_quota", "awaiting_quota_decision", "awaiting_external_handoff"].includes(w.status)
+    );
+    const dDot = document.getElementById("dock-pulse-dot");
+    const dStat = document.getElementById("dock-status-badge");
+    if (dDot && dStat) {
+      const busy = activeTasks > 0 || activeWfs.length > 0;
+      dDot.className = busy ? "pulse running" : "pulse";
+      dStat.textContent = busy
+        ? (activeWfs[0] ? wfStatusZh(activeWfs[0].status) : `${activeTasks} 个任务运行中`)
+        : "就绪";
+    }
+
+    const dNotice = document.getElementById("dock-notice");
+    if (dNotice) {
+      dNotice.textContent = state.notice || "";
+      dNotice.classList.toggle("error", !!state.noticeError);
+    }
+
+    if (!compact) return;
+
+    // 1. Live Quota Card
+    const qCard = document.getElementById("dock-quota-card");
+    if (qCard) {
+      const lq = state.liveQuotas || {};
+      const cx = lq.codex || {};
+      const p = cx.primary;
+      const s = cx.secondary;
+      const meterRow = (label, win) => {
+        if (!win) return "";
+        const pct = win.expired ? 100 : Math.max(0, Math.min(100, Math.round(win.remaining_percent)));
+        const barCls = pct <= 0 ? "zero" : (pct <= 25 ? "warn" : "");
+        const cdHtml = !win.expired && typeof win.resets_at_epoch === "number"
+          ? `<span class="live-cd" data-epoch="${win.resets_at_epoch}">${esc(formatCountdownZh(calcRemainingSec(win.resets_at_epoch)))}</span> 后重置`
+          : (win.expired ? "窗口已重置" : "");
+        return `<div class="q-meter">
+          <div class="q-meter-top">
+            <span><strong>${esc(label)}</strong> 剩余 <strong>${pct}%</strong></span>
+            <span style="color:var(--text-secondary)">${cdHtml}</span>
+          </div>
+          <div class="q-bar-bg"><div class="q-bar-fill ${barCls}" style="width:${pct}%"></div></div>
+        </div>`;
+      };
+      const codexHtml = cx.has_telemetry
+        ? `<div class="row-between" style="font-size:11.5px">
+            <strong>📊 Codex 额度${cx.plan_type ? ` (${esc(cx.plan_type)})` : ""}</strong>
+            <span style="font-size:10px;color:var(--text-secondary)">实时本地遥测</span>
+          </div>
+          ${meterRow("5小时窗口", p)}
+          ${meterRow("7天周窗口", s)}`
+        : `<div style="font-size:11px;color:var(--text-secondary)"><strong>📊 Codex 额度：</strong>暂无本地会话额度记录（运行一次后自动显示 5h/7d 剩余%）</div>`;
+
+      const healthMap = new Map((state.health || []).map((h) => [h.agent, h]));
+      const tile = (key, title, extraSub) => {
+        const info = lq[key] || {};
+        const h = healthMap.get(key);
+        const isZero = !!info.exhausted;
+        const ok = key === "gemini_app" ? (info.available ?? state.geminiDesktopAvailable) : (h ? h.available : true);
+        const dot = isZero ? "🔴" : (ok ? "🟢" : "⚪");
+        let sub = extraSub || (ok ? "可用" : "未检测到");
+        if (isZero) {
+          sub = typeof info.resume_at_epoch === "number"
+            ? `额度0 · <span class="live-cd" data-epoch="${info.resume_at_epoch}">${esc(formatCountdownZh(calcRemainingSec(info.resume_at_epoch)))}</span>`
+            : "额度为 0";
+        }
+        return `<div class="aq-tile ${isZero ? "zero" : ""}">
+          <div class="aq-name"><span>${esc(title)}</span><span>${dot}</span></div>
+          <div class="aq-sub">${sub}</div>
+        </div>`;
+      };
+      const kimiTok = lq.kimi?.latest_session_tokens ? `近期 ${formatTokensShort(lq.kimi.latest_session_tokens)}` : "常规编程可用";
+      const gAppSub = (lq.gemini_app?.available ?? state.geminiDesktopAvailable) ? "Task远程沙箱·后台" : "未安装桌面端";
+
+      qCard.innerHTML = `
+        ${codexHtml}
+        <div class="agent-quota-grid">
+          ${tile("gemini", "Gemini CLI", "搜索/常规编程")}
+          ${tile("gemini_app", "Gemini 应用端", gAppSub)}
+          ${tile("kimi", "Kimi Code", kimiTok)}
+          ${tile("cursor", "Cursor CLI", "常规编辑重构")}
+        </div>
+      `;
+    }
+
+    // 2. Active Workflow / Quota Decision / Gemini App Handoff Card in Compact Dock
+    const activeEl = document.activeElement;
+    if (activeEl && (activeEl.id === "quota-switch-select" || activeEl.id === "handoff-result-input" || activeEl.id === "handoff-fallback-select")) {
+      return;
+    }
+    const wfArea = document.getElementById("dock-workflow-area");
+    if (!wfArea) return;
+    const focusWf =
+      (state.workflows || []).find((w) => ["awaiting_quota_decision", "awaiting_external_handoff", "waiting_for_quota"].includes(w.status)) ||
+      (state.workflows || []).find((w) => ["planning", "running", "awaiting_approval"].includes(w.status)) ||
+      state.selectedWorkflow;
+
+    if (!focusWf) {
+      wfArea.innerHTML = "";
+      return;
+    }
+    const done = (focusWf.steps || []).filter((s) => s.status === "completed").length;
+    const total = (focusWf.steps || []).length;
+    const qHtml = renderQuotaCard(focusWf);
+    const hHtml = renderHandoffCard(focusWf);
+    wfArea.innerHTML = `
+      ${qHtml}
+      ${hHtml}
+      <div class="dock-card">
+        <div class="row-between">
+          <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🤖 ${esc(focusWf.title || focusWf.workflow_id)}</strong>
+          <span class="badge ${esc(focusWf.status === "planning" || focusWf.status === "awaiting_approval" ? "running" : focusWf.status)}">${esc(wfStatusZh(focusWf.status))}</span>
+        </div>
+        <div style="font-size:11px;color:var(--text-secondary);margin-top:4px">
+          进度：${done}/${total} 步 ${focusWf.duration_ms != null ? `· ${(focusWf.duration_ms/1000).toFixed(1)}s` : ""}
+        </div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:7px">
+          ${focusWf.status === "awaiting_approval" ? `<button class="btn primary dock-wf-act" data-wf="${esc(focusWf.workflow_id)}" data-act="approve">✅ 批准执行</button>` : ""}
+          ${focusWf.status === "failed" || focusWf.status === "cancelled" ? `<button class="btn primary dock-wf-act" data-wf="${esc(focusWf.workflow_id)}" data-act="retry">🔁 重试</button>` : ""}
+          ${["planning", "running", "waiting_for_quota"].includes(focusWf.status) ? `<button class="btn danger dock-wf-act" data-wf="${esc(focusWf.workflow_id)}" data-act="stop">⏹ 终止</button>` : ""}
+          <button class="btn" id="dock-open-wf-detail" data-wf="${esc(focusWf.workflow_id)}">查看详情 →</button>
+        </div>
+      </div>
+    `;
+    bindWorkflowCardActions(wfArea, focusWf);
+    wfArea.querySelectorAll(".dock-wf-act").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await apiCall("/api/workflow-action", "POST", {
+          action: btn.getAttribute("data-act"),
+          workflowId: btn.getAttribute("data-wf"),
+        });
+        pollState();
+      });
+    });
+    const detailBtn = wfArea.querySelector("#dock-open-wf-detail");
+    if (detailBtn) {
+      detailBtn.addEventListener("click", async () => {
+        state.selectedWorkflowId = detailBtn.getAttribute("data-wf");
+        state.activeTab = "autopilot";
+        await setCompactMode(false);
+      });
+    }
+  }
+
   function renderTopbarControls() {
+    renderLiveQuotaPills();
     const enabled = state.hostSettings?.autopilot_enabled !== false;
     const toggleBtn = document.getElementById("autopilot-toggle-btn");
     const toggleLbl = document.getElementById("autopilot-toggle-label");
@@ -1122,7 +1491,7 @@
     deleteTasks({ clean_finished: true, agent: "all" });
   });
 
-  async function pollState(forceHealth = false) {
+  async function pollState(forceHealth = false, forceQuotas = false) {
     if (state.deleting) return;
     const version = ++state.refreshVersion;
     try {
@@ -1130,6 +1499,7 @@
       if (state.selectedTaskId) q.set("taskId", state.selectedTaskId);
       if (state.selectedWorkflowId) q.set("workflowId", state.selectedWorkflowId);
       if (forceHealth) q.set("refreshHealth", "1");
+      if (forceQuotas) q.set("refreshQuotas", "1");
       const data = await apiCall(`/api/state?${q.toString()}`, "GET");
       if (state.deleting || version !== state.refreshVersion) return;
       state.tasks = data.tasks || [];
@@ -1141,6 +1511,7 @@
       if (data.routing) state.routing = data.routing;
       if (data.hostSettings) state.hostSettings = data.hostSettings;
       if (data.quotaStates && typeof data.quotaStates === "object") state.quotaStates = data.quotaStates;
+      if (data.liveQuotas && typeof data.liveQuotas === "object") state.liveQuotas = data.liveQuotas;
       state.geminiDesktopAvailable = !!data.geminiDesktopAvailable;
       state.events = data.events || [];
       state.diff = data.diff || "";
@@ -1173,10 +1544,12 @@
       return `<span class="pill ${cls}" title="${esc(h.version || h.error || '')}">${icon} ${esc(h.agent)}</span>`;
     }).join("");
 
+    renderCompactDock();
     renderTopbarControls();
-    renderTaskList(state.tasks.filter((item) => state.filterAgent === "all" || item.agent === state.filterAgent));
-
-    renderMainTab();
+    if (state.hostSettings?.compact_sidebar === false) {
+      renderTaskList(state.tasks.filter((item) => state.filterAgent === "all" || item.agent === state.filterAgent));
+      renderMainTab();
+    }
   }
 
   function wfStatusZh(st) {
@@ -1186,6 +1559,7 @@
       awaiting_approval: "大纲就绪 · 等待批准",
       awaiting_quota_decision: "⚠️ 额度为 0 · 等待你选择",
       waiting_for_quota: "⏳ 等待额度恢复中（恢复后自动续跑）",
+      awaiting_external_handoff: "✨ 等待 Gemini 应用端回传（后台待命）",
       running: "Host 全自动执行中",
       completed: "全流程已完成",
       failed: "部分步骤失败",
@@ -1248,10 +1622,129 @@
     `;
   }
 
+  function renderHandoffCard(wf) {
+    if (!wf || !wf.external_handoff || wf.status !== "awaiting_external_handoff") return "";
+    const eh = wf.external_handoff;
+    const fallbacks = Array.isArray(eh.available_local_fallbacks) && eh.available_local_fallbacks.length
+      ? eh.available_local_fallbacks
+      : ["gemini", "kimi", "cursor"];
+    const pref = (state.selectedFallbackAgent && fallbacks.includes(state.selectedFallbackAgent))
+      ? state.selectedFallbackAgent
+      : fallbacks[0];
+    const fbOpts = fallbacks.map((ag) => `<option value="${esc(ag)}" ${ag === pref ? "selected" : ""}>${esc(ag)}</option>`).join("");
+    return `
+      <div class="handoff-card">
+        <h3>✨ Gemini 应用端（Task 远程电脑模式）后台交接</h3>
+        <div class="zh-text" style="font-size:12px">
+          <div><strong>待执行步骤：</strong>[${esc(eh.step_id || "")}] ${esc(eh.step_title || "")}</div>
+          <div style="color:var(--text-secondary);margin-top:2px">已按你的偏好在后台静默就绪（未自动弹出窗口）。复制下方指令到 Gemini 应用端 Task 模式完成远程编程与验证后，把结果贴回此处即可自动续跑后续步骤。</div>
+        </div>
+        <div class="quota-action-row">
+          <button class="btn gemini-desk" id="handoff-copy-btn">📋 复制 Task 指令</button>
+          ${state.geminiDesktopAvailable ? `<button class="btn" id="handoff-manual-open-btn" title="仅在你手动点击时打开 Gemini 桌面端">✨ 手动打开 Gemini</button>` : ""}
+        </div>
+        <textarea class="handoff-textarea" id="handoff-result-input" placeholder="把 Gemini 应用端 Task 模式远程编程与验证后的代码/结论粘贴到这里...">${esc(state.handoffDraft || "")}</textarea>
+        <div class="quota-action-row">
+          <button class="btn primary" id="handoff-submit-btn">✅ 提交回传并自动续跑</button>
+          <select class="quota-select" id="handoff-fallback-select">${fbOpts}</select>
+          <button class="btn" id="handoff-fallback-btn">🔀 改用本地 CLI 执行</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindWorkflowCardActions(container, wf) {
+    if (!container || !wf) return;
+    container.querySelectorAll(".wf-act-btn").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const act = el.getAttribute("data-act");
+        await apiCall("/api/workflow-action", "POST", { action: act, workflowId: wf.workflow_id });
+        if (act === "delete") state.selectedWorkflowId = null;
+        pollState(false, true);
+      });
+    });
+    const switchSel = container.querySelector("#quota-switch-select");
+    if (switchSel) {
+      switchSel.addEventListener("change", () => {
+        state.selectedBackupAgent = switchSel.value;
+      });
+    }
+    const switchBtn = container.querySelector("#wf-switch-agent-btn");
+    if (switchBtn) {
+      switchBtn.addEventListener("click", async () => {
+        const sel = container.querySelector("#quota-switch-select");
+        const targetAgent = sel ? sel.value : "";
+        state.selectedBackupAgent = null;
+        await apiCall("/api/workflow-action", "POST", {
+          action: "switch_agent",
+          workflowId: wf.workflow_id,
+          targetAgent,
+        });
+        pollState(false, true);
+      });
+    }
+    const copyBtn = container.querySelector("#handoff-copy-btn");
+    if (copyBtn && wf.external_handoff) {
+      copyBtn.addEventListener("click", async () => {
+        const ok = await copyToClipboard(wf.external_handoff.prompt_text || "");
+        state.noticeError = !ok;
+        state.notice = ok ? "已复制 Gemini 应用端 Task 指令到剪贴板！" : "复制失败，请从指令文件读取。";
+        render();
+      });
+    }
+    const openGemBtn = container.querySelector("#handoff-manual-open-btn");
+    if (openGemBtn) {
+      openGemBtn.addEventListener("click", async () => {
+        const res = await apiCall("/api/open-gemini-desktop", "POST", {});
+        state.noticeError = !res.ok;
+        state.notice = res.message || "已手动打开 Gemini 应用端";
+        render();
+      });
+    }
+    const resInput = container.querySelector("#handoff-result-input");
+    if (resInput) {
+      resInput.addEventListener("input", () => {
+        state.handoffDraft = resInput.value;
+      });
+    }
+    const submitHandoffBtn = container.querySelector("#handoff-submit-btn");
+    if (submitHandoffBtn) {
+      submitHandoffBtn.addEventListener("click", async () => {
+        const resultText = (resInput ? resInput.value : state.handoffDraft || "").trim();
+        state.handoffDraft = "";
+        await apiCall("/api/workflow-action", "POST", {
+          action: "complete_handoff",
+          workflowId: wf.workflow_id,
+          resultText,
+        });
+        pollState(false, true);
+      });
+    }
+    const fbSel = container.querySelector("#handoff-fallback-select");
+    if (fbSel) {
+      fbSel.addEventListener("change", () => {
+        state.selectedFallbackAgent = fbSel.value;
+      });
+    }
+    const fbBtn = container.querySelector("#handoff-fallback-btn");
+    if (fbBtn) {
+      fbBtn.addEventListener("click", async () => {
+        const targetAgent = fbSel ? fbSel.value : "";
+        state.selectedFallbackAgent = null;
+        await apiCall("/api/workflow-action", "POST", {
+          action: "fallback_handoff",
+          workflowId: wf.workflow_id,
+          targetAgent,
+        });
+        pollState(false, true);
+      });
+    }
+  }
+
   function renderAutopilotTab(box) {
     const r = state.routing || {};
     const wf = state.selectedWorkflow;
-    const normalLabel = (r.coding || "auto") === "auto" ? "灵活(反重力Gemini/kimi/cursor)" : r.coding;
+    const normalLabel = (r.coding || "auto") === "auto" ? "灵活(反重力Gemini/应用端Task/kimi/cursor)" : r.coding;
     const diffZh = (d) => ({ hard: "🔥 高难核心", normal: "⚡ 常规", easy: "🌿 轻量" }[d] || "⚡ 常规");
     const routingHtml = `
       <div class="routing-bar">
@@ -1313,6 +1806,7 @@
       ${routingHtml}
       ${wfListHtml}
       ${renderQuotaCard(wf)}
+      ${renderHandoffCard(wf)}
       <div class="card zh-card">
         <div class="row-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
           <div>
@@ -1351,38 +1845,12 @@ ${wf.plan_summary_zh ? `\n<strong>Codex 大纲总览：</strong>${esc(wf.plan_su
         pollState();
       });
     });
-    box.querySelectorAll(".wf-act-btn").forEach((el) => {
-      el.addEventListener("click", async () => {
-        const act = el.getAttribute("data-act");
-        await apiCall("/api/workflow-action", "POST", { action: act, workflowId: wf.workflow_id });
-        if (act === "delete") state.selectedWorkflowId = null;
-        pollState();
-      });
-    });
-    const switchSel = box.querySelector("#quota-switch-select");
-    if (switchSel) {
-      switchSel.addEventListener("change", () => {
-        state.selectedBackupAgent = switchSel.value;
-      });
-    }
-    const switchBtn = box.querySelector("#wf-switch-agent-btn");
-    if (switchBtn) {
-      switchBtn.addEventListener("click", async () => {
-        const sel = box.querySelector("#quota-switch-select");
-        const targetAgent = sel ? sel.value : "";
-        state.selectedBackupAgent = null;
-        await apiCall("/api/workflow-action", "POST", {
-          action: "switch_agent",
-          workflowId: wf.workflow_id,
-          targetAgent,
-        });
-        pollState();
-      });
-    }
+    bindWorkflowCardActions(box, wf);
   }
 
   function renderMainTab() {
-    if (document.activeElement && document.activeElement.id === "quota-switch-select") {
+    const ae = document.activeElement;
+    if (ae && ["quota-switch-select", "handoff-result-input", "handoff-fallback-select"].includes(ae.id)) {
       return;
     }
     const box = document.getElementById("main-content");
@@ -1529,22 +1997,40 @@ ${wf.plan_summary_zh ? `\n<strong>Codex 大纲总览：</strong>${esc(wf.plan_su
   });
 
   const apModal = document.getElementById("autopilot-modal");
-  document.getElementById("autopilot-toggle-btn").addEventListener("click", async () => {
+  async function toggleAutopilotMode() {
     const nextEnabled = state.hostSettings?.autopilot_enabled === false;
     try {
       const res = await apiCall("/api/settings", "POST", { autopilot_enabled: nextEnabled });
       if (res?.hostSettings) state.hostSettings = res.hostSettings;
       state.noticeError = false;
       state.notice = nextEnabled
-        ? "已开启 Host Autopilot 模式（对话将默认使用自动规划协同）。"
-        : "已关闭 Host Autopilot 模式（对话将默认不使用自动规划）。";
+        ? "已开启 Host Autopilot 模式（对话默认使用自动规划协同）。"
+        : "已关闭 Host Autopilot 模式（对话默认不使用自动规划）。";
       render();
     } catch (err) {
       state.noticeError = true;
       state.notice = "切换 Autopilot 模式失败：" + (err.message || String(err));
       render();
     }
-  });
+  }
+  async function setCompactMode(nextCompact) {
+    try {
+      const res = await apiCall("/api/settings", "POST", { compact_sidebar: !!nextCompact });
+      if (res?.hostSettings) state.hostSettings = res.hostSettings;
+      else state.hostSettings = { ...(state.hostSettings || {}), compact_sidebar: !!nextCompact };
+      render();
+    } catch (_) {
+      state.hostSettings = { ...(state.hostSettings || {}), compact_sidebar: !!nextCompact };
+      render();
+    }
+  }
+  document.getElementById("autopilot-toggle-btn").addEventListener("click", toggleAutopilotMode);
+  document.getElementById("dock-autopilot-toggle-btn").addEventListener("click", toggleAutopilotMode);
+  document.getElementById("dock-expand-btn").addEventListener("click", () => setCompactMode(false));
+  document.getElementById("compact-mode-btn").addEventListener("click", () => setCompactMode(true));
+  document.getElementById("dock-refresh-btn").addEventListener("click", () => pollState(true, true));
+  document.getElementById("dock-new-ap-btn").addEventListener("click", () => { apModal.style.display = "flex"; });
+  document.getElementById("dock-new-task-btn").addEventListener("click", () => { modal.style.display = "flex"; });
   document.getElementById("open-autopilot-btn").addEventListener("click", () => { apModal.style.display = "flex"; });
   document.getElementById("close-ap-modal-btn").addEventListener("click", () => { apModal.style.display = "none"; });
   document.getElementById("cancel-ap-modal-btn").addEventListener("click", () => { apModal.style.display = "none"; });

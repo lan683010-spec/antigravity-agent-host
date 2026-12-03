@@ -16,6 +16,7 @@ DEFAULT_HOST_SETTINGS: dict[str, Any] = {
     "autopilot_enabled": True,
     "quota_policy": "ask",  # "ask" | "wait" | "switch"
     "probe_interval_sec": 300,
+    "compact_sidebar": True,
 }
 
 _QUOTA_ERROR_RE = re.compile(
@@ -64,6 +65,8 @@ def load_host_settings() -> dict[str, Any]:
                     settings["quota_policy"] = data["quota_policy"]
                 if isinstance(data.get("probe_interval_sec"), (int, float)) and data["probe_interval_sec"] >= 15:
                     settings["probe_interval_sec"] = int(data["probe_interval_sec"])
+                if isinstance(data.get("compact_sidebar"), bool):
+                    settings["compact_sidebar"] = data["compact_sidebar"]
         except Exception:
             pass
     return settings
@@ -77,6 +80,8 @@ def save_host_settings(patch: dict[str, Any]) -> dict[str, Any]:
         current["quota_policy"] = patch["quota_policy"]
     if isinstance(patch.get("probe_interval_sec"), (int, float)) and patch["probe_interval_sec"] >= 15:
         current["probe_interval_sec"] = int(patch["probe_interval_sec"])
+    if "compact_sidebar" in patch and isinstance(patch["compact_sidebar"], bool):
+        current["compact_sidebar"] = patch["compact_sidebar"]
 
     path = host_settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -367,3 +372,202 @@ def load_quota_states() -> dict[str, dict[str, Any]]:
         items.append((key, item))
     items.sort(key=lambda pair: str(pair[1].get("detected_at") or ""), reverse=True)
     return dict(items)
+
+
+def find_gemini_desktop_exe() -> Path | None:
+    local_app = os.environ.get("LOCALAPPDATA")
+    candidates = [
+        Path(local_app) / "Google" / "Gemini" / "Gemini.exe" if local_app else None,
+        Path.home() / "AppData" / "Local" / "Google" / "Gemini" / "Gemini.exe",
+    ]
+    for p in candidates:
+        if p and p.is_file():
+            return p
+    return None
+
+
+def _format_window_telemetry(raw_win: dict[str, Any] | None, now_ts: float) -> dict[str, Any] | None:
+    if not isinstance(raw_win, dict):
+        return None
+    used = float(raw_win.get("used_percent") or 0.0)
+    used = max(0.0, min(100.0, used))
+    win_min = int(raw_win.get("window_minutes") or 0)
+    resets_at = raw_win.get("resets_at")
+    reset_epoch = float(resets_at) if isinstance(resets_at, (int, float)) else None
+    expired = bool(reset_epoch is not None and now_ts >= reset_epoch)
+    rem_sec = max(0, int(reset_epoch - now_ts)) if reset_epoch is not None else None
+    remaining_pct = 100.0 if expired else round(max(0.0, 100.0 - used), 1)
+    label = f"{win_min // 1440}天" if win_min >= 1440 else (f"{win_min // 60}小时" if win_min >= 60 else f"{win_min}分")
+    reset_iso = (
+        datetime.fromtimestamp(reset_epoch, tz=_local_tz()).isoformat(timespec="seconds")
+        if reset_epoch is not None
+        else None
+    )
+    return {
+        "label": label,
+        "window_minutes": win_min,
+        "used_percent": round(0.0 if expired else used, 1),
+        "remaining_percent": remaining_pct,
+        "resets_at_epoch": reset_epoch,
+        "resets_at": reset_iso,
+        "remaining_sec": rem_sec,
+        "countdown_zh": "已重置" if expired else format_countdown_zh(rem_sec),
+        "expired": expired,
+    }
+
+
+def read_codex_live_quota(*, codex_home: Path | None = None) -> dict[str, Any]:
+    """Read Codex CLI local session telemetry (`rate_limits`) for real 5h / 7d remaining quota."""
+    base = codex_home or (Path.home() / ".codex")
+    sessions_dir = base / "sessions"
+    now_ts = datetime.now(timezone.utc).timestamp()
+    out: dict[str, Any] = {
+        "agent": "codex",
+        "has_telemetry": False,
+        "plan_type": None,
+        "primary": None,
+        "secondary": None,
+        "observed_at": None,
+    }
+    if not sessions_dir.is_dir():
+        return out
+
+    try:
+        files = sorted(
+            sessions_dir.rglob("*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:12]
+    except Exception:
+        return out
+
+    best_any: tuple[str, dict[str, Any]] | None = None
+    best_codex: tuple[str, dict[str, Any]] | None = None
+    for fpath in files:
+        try:
+            with fpath.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"rate_limits"' not in line or '"used_percent"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    payload = obj.get("payload")
+                    if not isinstance(payload, dict):
+                        continue
+                    rl = payload.get("rate_limits")
+                    if not isinstance(rl, dict) or not (rl.get("primary") or rl.get("secondary")):
+                        continue
+                    ts = str(obj.get("timestamp") or "")
+                    if rl.get("limit_id") == "codex":
+                        best_codex = (ts, rl)
+                    else:
+                        best_any = (ts, rl)
+        except Exception:
+            continue
+        if best_codex:
+            break
+
+    chosen = best_codex or best_any
+    if not chosen:
+        return out
+    obs_ts, rl = chosen
+    out["has_telemetry"] = True
+    out["plan_type"] = rl.get("plan_type")
+    out["primary"] = _format_window_telemetry(rl.get("primary"), now_ts)
+    out["secondary"] = _format_window_telemetry(rl.get("secondary"), now_ts)
+    out["observed_at"] = obs_ts
+    return out
+
+
+def read_kimi_live_usage(*, kimi_home: Path | None = None) -> dict[str, Any]:
+    """Read Kimi Code local session wire log for latest session token usage."""
+    base = kimi_home or (Path.home() / ".kimi-code")
+    sessions_dir = base / "sessions"
+    out: dict[str, Any] = {
+        "agent": "kimi",
+        "has_telemetry": False,
+        "latest_session_tokens": None,
+        "observed_at": None,
+    }
+    if not sessions_dir.is_dir():
+        return out
+    try:
+        wires = sorted(
+            sessions_dir.rglob("wire.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:4]
+    except Exception:
+        return out
+    for wpath in wires:
+        try:
+            lines = wpath.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
+            for ln in reversed(lines):
+                if '"token_counting.turn_recorded"' in ln:
+                    obj = json.loads(ln)
+                    tok = obj.get("tokens")
+                    if isinstance(tok, (int, float)):
+                        out["has_telemetry"] = True
+                        out["latest_session_tokens"] = int(tok)
+                        t_ms = obj.get("time")
+                        if isinstance(t_ms, (int, float)):
+                            out["observed_at"] = datetime.fromtimestamp(
+                                t_ms / 1000.0, tz=_local_tz()
+                            ).isoformat(timespec="seconds")
+                        return out
+        except Exception:
+            continue
+    return out
+
+
+def collect_live_quotas() -> dict[str, Any]:
+    """Aggregate live quota telemetry and active exhaustion countdowns across all agents."""
+    exhausted_map = load_quota_states()
+    codex_q = read_codex_live_quota()
+    kimi_q = read_kimi_live_usage()
+    gemini_app_exe = find_gemini_desktop_exe()
+
+    def _merge(agent: str, base: dict[str, Any]) -> dict[str, Any]:
+        ex = exhausted_map.get(agent)
+        if ex:
+            base["exhausted"] = True
+            base["exhausted_mode"] = ex.get("mode")
+            base["resume_at"] = ex.get("resume_at")
+            base["resume_at_epoch"] = ex.get("resume_at_epoch")
+            base["remaining_sec"] = ex.get("remaining_sec")
+            base["countdown_zh"] = ex.get("countdown_zh")
+            base["workflow_id"] = ex.get("workflow_id")
+        else:
+            base["exhausted"] = False
+        return base
+
+    codex_entry = _merge("codex", codex_q)
+    # Also mark codex exhausted if live 5h primary telemetry shows 0% remaining & not yet reset
+    p_win = codex_entry.get("primary")
+    if p_win and not p_win.get("expired") and float(p_win.get("remaining_percent", 100)) <= 0.0:
+        if not codex_entry.get("exhausted"):
+            codex_entry["exhausted"] = True
+            codex_entry["exhausted_mode"] = "telemetry_limit"
+            codex_entry["resume_at"] = p_win.get("resets_at")
+            codex_entry["resume_at_epoch"] = p_win.get("resets_at_epoch")
+            codex_entry["remaining_sec"] = p_win.get("remaining_sec")
+            codex_entry["countdown_zh"] = p_win.get("countdown_zh")
+
+    return {
+        "codex": codex_entry,
+        "gemini": _merge("gemini", {"agent": "gemini", "has_telemetry": False, "note": "CLI 按需调用"}),
+        "gemini_app": _merge(
+            "gemini_app",
+            {
+                "agent": "gemini_app",
+                "available": gemini_app_exe is not None,
+                "executable": str(gemini_app_exe) if gemini_app_exe else None,
+                "mode": "background_handoff",
+                "note": "Task 远程电脑编程与验证（后台交接）",
+            },
+        ),
+        "kimi": _merge("kimi", kimi_q),
+        "cursor": _merge("cursor", {"agent": "cursor", "has_telemetry": False, "note": "CLI 按需调用"}),
+    }

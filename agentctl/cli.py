@@ -14,6 +14,7 @@ from agentctl.adapters import get_adapter, list_adapters
 from agentctl.adapters.custom import save_custom_adapter
 from agentctl.core.quota import (
     clear_quota_state,
+    collect_live_quotas,
     format_countdown_zh,
     load_host_settings,
     load_quota_states,
@@ -238,6 +239,12 @@ def _wait_summary_zh(target: TaskMeta | WorkflowState) -> str:
                 f"⚠️ Agent {qw.get('agent')} 额度已耗尽（预计恢复：{qw.get('resume_at') or '未提供'}，"
                 f"剩余 {cd}）。请决定：继续等待恢复后自动续跑，或切换备用 Agent（{backups}）。"
             )
+        elif status == "awaiting_external_handoff" and target.external_handoff:
+            eh = target.external_handoff
+            detail = (
+                f"✨ 步骤 [{eh.get('step_id')}] {eh.get('step_title')} 已在后台准备就绪，等待交由 Gemini 应用端（Task 远程电脑模式）执行并验证（未自动弹窗）。"
+                f"指令文件：{eh.get('prompt_file')}。"
+            )
         else:
             detail = (target.error or "；".join(step_details) or target.final_summary_zh
                       or target.plan_summary_zh)
@@ -303,7 +310,12 @@ def _cmd_wait(args: argparse.Namespace, store: RunStore) -> int:
         print(json.dumps(target.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(_wait_summary_zh(target))
-    return 0 if target.status in ("completed", "awaiting_approval", "awaiting_quota_decision") else 1
+    return 0 if target.status in (
+        "completed",
+        "awaiting_approval",
+        "awaiting_quota_decision",
+        "awaiting_external_handoff",
+    ) else 1
 
 
 def _cmd_delete(args: argparse.Namespace, store: RunStore) -> int:
@@ -420,6 +432,11 @@ def _cmd_workflow(args: argparse.Namespace, store: RunStore) -> int:
         wf = engine.choose_quota_wait_async(wf_id, wait_sec=args.wait)
     elif action == "switch-agent":
         wf = engine.choose_quota_switch_async(wf_id, target_agent=args.agent, wait_sec=args.wait)
+    elif action == "complete-handoff":
+        res_text = _resolve_prompt(args.result, args.result_file) if (args.result or args.result_file) else ""
+        wf = engine.complete_external_handoff_async(wf_id, res_text, wait_sec=args.wait)
+    elif action == "fallback-handoff":
+        wf = engine.fallback_external_handoff_async(wf_id, target_agent=args.agent, wait_sec=args.wait)
     elif action == "stop":
         wf = engine.stop_workflow(wf_id)
     elif action == "delete":
@@ -450,16 +467,36 @@ def _cmd_settings(args: argparse.Namespace) -> int:
             patch["quota_policy"] = args.quota_policy
         if args.probe_interval is not None:
             patch["probe_interval_sec"] = args.probe_interval
+        if getattr(args, "compact", None) is not None:
+            patch["compact_sidebar"] = args.compact == "on"
         cfg = save_host_settings(patch)
     if args.json:
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
     else:
         ap = "开启" if cfg.get("autopilot_enabled", True) else "关闭"
-        print(f"Host Autopilot: {ap} | 额度为0策略: {cfg.get('quota_policy')} | 探测间隔: {cfg.get('probe_interval_sec')}s")
+        cp = "精简贴边" if cfg.get("compact_sidebar", True) else "完整视图"
+        print(f"Host Autopilot: {ap} | 右侧栏模式: {cp} | 额度为0策略: {cfg.get('quota_policy')} | 探测间隔: {cfg.get('probe_interval_sec')}s")
     return 0
 
 
 def _cmd_quota(args: argparse.Namespace) -> int:
+    if args.quota_action == "live":
+        live = collect_live_quotas()
+        if args.json:
+            print(json.dumps(live, ensure_ascii=False, indent=2))
+        else:
+            cx = live.get("codex") or {}
+            p = cx.get("primary") or {}
+            s = cx.get("secondary") or {}
+            if cx.get("has_telemetry"):
+                print(
+                    f"- codex ({cx.get('plan_type') or '-'}): "
+                    f"5h 剩余 {p.get('remaining_percent', '-')}% ({p.get('countdown_zh', '-')}) | "
+                    f"7d 剩余 {s.get('remaining_percent', '-')}% ({s.get('countdown_zh', '-')})"
+                )
+            else:
+                print("- codex: 暂无本地额度记录")
+        return 0
     if args.quota_action == "clear":
         clear_quota_state(args.agent)
     states = load_quota_states()
@@ -598,10 +635,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf = sub.add_parser("workflow", help="Manage autonomous workflows")
     p_wf.add_argument(
         "wf_action",
-        choices=["list", "status", "approve", "retry", "wait-quota", "switch-agent", "stop", "delete"],
+        choices=[
+            "list",
+            "status",
+            "approve",
+            "retry",
+            "wait-quota",
+            "switch-agent",
+            "complete-handoff",
+            "fallback-handoff",
+            "stop",
+            "delete",
+        ],
     )
     p_wf.add_argument("workflow_id", nargs="?", help="Target workflow ID")
-    p_wf.add_argument("--agent", help="Target backup agent for switch-agent")
+    p_wf.add_argument("--agent", help="Target backup/local agent for switch-agent or fallback-handoff")
+    p_wf.add_argument("--result", help="Returned result text for complete-handoff (use '-' for stdin)")
+    p_wf.add_argument("--result-file", help="Read returned result text from a UTF-8 file")
     p_wf.add_argument("--limit", type=int, default=20)
     p_wf.add_argument("--wait", type=float, default=1.0)
     p_wf.add_argument("--json", action="store_true")
@@ -609,12 +659,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_set = sub.add_parser("settings", help="Read or update Host Autopilot & quota settings")
     p_set.add_argument("settings_action", choices=["get", "set"])
     p_set.add_argument("--autopilot", choices=["on", "off"], help="Enable or disable Host Autopilot mode")
+    p_set.add_argument("--compact", choices=["on", "off"], help="Enable or disable compact right-sidebar dock mode")
     p_set.add_argument("--quota-policy", choices=["ask", "wait", "switch"], help="Default quota=0 policy")
     p_set.add_argument("--probe-interval", type=int, help="Fallback probe interval in seconds when reset time is unknown")
     p_set.add_argument("--json", action="store_true")
 
-    p_quota = sub.add_parser("quota", help="Inspect or clear recorded agent quota countdowns")
-    p_quota.add_argument("quota_action", choices=["status", "clear"])
+    p_quota = sub.add_parser("quota", help="Inspect live quotas or clear recorded agent quota countdowns")
+    p_quota.add_argument("quota_action", choices=["status", "live", "clear"])
     p_quota.add_argument("--agent", help="Optional agent name to clear")
     p_quota.add_argument("--json", action="store_true")
 
