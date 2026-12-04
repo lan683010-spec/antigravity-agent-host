@@ -627,7 +627,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--coding-hard-agent", help="Override hard coding agent (default: codex)")
     p_auto.add_argument("--deep-research-agent", help="Override deep research agent (default: codex)")
     p_auto.add_argument("--coding-agent", help="Override regular coding agent (default: auto)")
-    p_auto.add_argument("--research-agent", help="Override web_search/text agent (default: gemini)")
+    p_auto.add_argument("--research-agent", help="Override web_search/research/text agent; omit to follow role routing (default: web_search→gemini_app, research/text→gemini)")
     p_auto.add_argument("--quota-policy", choices=["ask", "wait", "switch"], help="Quota=0 handling policy")
     p_auto.add_argument("--wait", type=float, default=2.0, help="Wait up to N seconds before returning")
     p_auto.add_argument("--json", action="store_true")

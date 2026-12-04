@@ -427,7 +427,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "research_agent": {
                     "type": "string",
-                    "description": "Override for web_search/research/text agent (default: gemini).",
+                    "description": "Override for web_search/research/text agent; omit or leave empty to follow role routing (default: web_search→gemini_app, research/text→gemini).",
                 },
                 "quota_policy": {
                     "type": "string",
@@ -503,7 +503,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "result_text": {
                     "type": "string",
-                    "description": "Returned code/verification result from Gemini Desktop App Task mode when action='complete_handoff'.",
+                    "description": "Returned result from the external handoff (Gemini app search/research/coding/review, or a controlled Antigravity step) when action='complete_handoff'.",
                 },
                 "autopilot_enabled": {
                     "type": "boolean",
@@ -524,11 +524,11 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "routing": {
                     "type": "object",
-                    "description": "Optional role mapping for set_routing, e.g. {\"planner\":\"codex\",\"deep_research\":\"codex\",\"coding_hard\":\"codex\",\"coding\":\"auto\",\"web_search\":\"gemini\"}.",
+                    "description": "Optional role mapping for set_routing, e.g. {\"planner\":\"codex\",\"deep_research\":\"codex\",\"coding_hard\":\"codex\",\"coding\":\"gemini_app\",\"web_search\":\"gemini_app\",\"research\":\"gemini\"}.",
                 },
                 "wait_sec": {
                     "type": "number",
-                    "description": "Optional wait seconds after approve/retry/wait_quota/switch_agent (default: 2).",
+                    "description": "Optional wait seconds after approve/retry/wait_quota/switch_agent/complete_handoff/fallback_handoff (default: 2).",
                 },
             },
             "required": ["action"],

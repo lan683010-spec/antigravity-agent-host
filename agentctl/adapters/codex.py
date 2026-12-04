@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +51,10 @@ class CodexAdapter(BaseAgentAdapter):
             return [found], env_overrides
 
         if os.name == "nt":
+            env_codex_path = os.environ.get("CODEX_CLI_PATH")
+            if env_codex_path and Path(env_codex_path).is_file():
+                return [env_codex_path], env_overrides
+
             local_appdata = os.environ.get("LOCALAPPDATA")
             if local_appdata:
                 codex_bin_root = Path(local_appdata) / "OpenAI" / "Codex" / "bin"
@@ -61,6 +67,36 @@ class CodexAdapter(BaseAgentAdapter):
                     if desktop_exes:
                         desktop_exes.sort(key=lambda p: p.stat().st_mtime, reverse=True)
                         return [str(desktop_exes[0])], env_overrides
+
+            codex_cfg = Path.home() / ".codex" / "config.toml"
+            if codex_cfg.is_file():
+                try:
+                    cfg_text = codex_cfg.read_text(encoding="utf-8", errors="replace")
+                    m = re.search(r"CODEX_CLI_PATH\s*=\s*['\"]([^'\"]+)['\"]", cfg_text)
+                    if m and Path(m.group(1)).is_file():
+                        return [m.group(1)], env_overrides
+                except OSError:
+                    pass
+
+            try:
+                proc = subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        "(Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                install_loc = (proc.stdout or "").strip()
+                if install_loc:
+                    appx_exe = Path(install_loc) / "app" / "resources" / "codex.exe"
+                    if appx_exe.is_file():
+                        return [str(appx_exe)], env_overrides
+            except Exception:
+                pass
 
         raise FileNotFoundError(
             "OpenAI Codex CLI (`codex`) not found. "

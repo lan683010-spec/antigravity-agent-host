@@ -20,6 +20,10 @@ def global_plugin_dir() -> Path:
 
 
 def runs_roots_index_path() -> Path:
+    # Explicit registry isolation, inherited by workflow subprocesses in tests.
+    override = os.environ.get("AGENTCTL_RUNS_ROOTS_FILE")
+    if override:
+        return Path(override).resolve()
     return global_plugin_dir() / "runs_roots.json"
 
 

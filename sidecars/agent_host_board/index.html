@@ -675,7 +675,7 @@
         <span id="autopilot-toggle-label">🤖 启用 Host Autopilot 模式：开</span>
       </button>
       <button class="btn" id="compact-mode-btn" title="收起为紧贴对话框右侧的精简贴边视图">📌 精简贴边</button>
-      <button class="btn autopilot" id="open-autopilot-btn" title="新建自动规划：Codex规划+深度研究+最难编程，常规编程灵活分给反重力Gemini/应用端Task/Kimi/Cursor，网页搜索与文本归Gemini">🚀 新建自动规划</button>
+      <button class="btn autopilot" id="open-autopilot-btn" title="新建自动规划：Codex规划+深度研究+最难编程，常规编程灵活分给反重力Gemini/应用端Task/Kimi/Cursor，网页搜索交给 Gemini 应用端（未安装回退 CLI），资料调研/文本交给 Gemini">🚀 新建自动规划</button>
       <button class="btn gemini-desk" id="open-gemini-desk-btn" style="display:none" title="手动打开本机 Gemini 桌面版应用">✨ Gemini 应用</button>
       <button class="btn primary" id="open-dispatch-btn">+ 派发单任务</button>
     </div>
@@ -765,7 +765,7 @@
         <button class="btn" id="close-ap-modal-btn">✕</button>
       </div>
       <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:10px;line-height:1.5">
-        <strong>Codex</strong> 负责任务大纲规划、<strong>🔬 深度研究</strong>与<strong>🔥 最难核心编程</strong>；常规编程灵活分配给 <strong>反重力 Gemini / Gemini 应用端(Task 远程沙箱) / Kimi / Cursor</strong>（及自定义 Agent），<strong>🌐 网页搜索/常规文本</strong>分配给 <strong>Gemini</strong>。应用端 Task 交接默认后台待命、不自动弹窗；额度为 0 时自动暂停并展示恢复倒计时。
+        <strong>Codex</strong> 负责任务大纲规划、<strong>🔬 深度研究</strong>与<strong>🔥 最难核心编程</strong>；常规编程灵活分配给 <strong>反重力 Gemini / Gemini 应用端(Task 远程沙箱) / Kimi / Cursor</strong>（及自定义 Agent），<strong>🌐 网页搜索</strong>交给 <strong>Gemini 应用端</strong>（未安装时回退本地 Gemini CLI），<strong>🔎 资料调研/📝 常规文本</strong>分配给 <strong>Gemini</strong>。应用端 Task 交接默认后台待命、不自动弹窗；额度为 0 时自动暂停并展示恢复倒计时。
       </div>
       <div class="form-row">
         <label>任务标题（可选）</label>
@@ -788,9 +788,11 @@
           </select>
         </div>
         <div class="form-row" style="flex:1">
-          <label>搜索/文本 Agent</label>
+          <label>搜索/调研/文本 Agent</label>
           <select id="ap-research">
-            <option value="gemini" selected>Gemini（默认搜索/文本）</option>
+            <option value="" selected>跟随默认策略（网页搜索→Gemini 应用端；资料调研/文本→Gemini）</option>
+            <option value="gemini">Gemini CLI（资料调研/文本）</option>
+            <option value="gemini_app">Gemini 应用端（联网检索/资料调研交接）</option>
             <option value="kimi">Kimi Code</option>
             <option value="codex">Codex</option>
           </select>
@@ -840,7 +842,7 @@
     const saved = disclosureStates.get(key) || [];
     container.querySelectorAll("details").forEach((detail, index) => { detail.open = !!saved[index]; });
   }
-  const statusZh = (status) => ({pending:"等待启动",running:"正在执行",completed:"已完成",failed:"执行失败",timeout:"执行超时",cancelled:"已取消",quota_paused:"额度耗尽暂停",awaiting_handoff:"等待应用端回传"}[status] || "状态未知");
+  const statusZh = (status) => ({pending:"等待启动",running:"正在执行",completed:"已完成",failed:"执行失败",timeout:"执行超时",cancelled:"已取消",quota_paused:"额度耗尽暂停",awaiting_handoff:"等待外部交接回传"}[status] || "状态未知");
   const sandboxZh = (mode) => ({
     "read-only":"🔒 只读安全模式：仅允许查看与分析代码，禁止修改任何文件",
     "workspace-write":"✍️ 工作区读写模式：允许在项目目录内修改代码并执行测试",
@@ -1559,12 +1561,23 @@
       awaiting_approval: "大纲就绪 · 等待批准",
       awaiting_quota_decision: "⚠️ 额度为 0 · 等待你选择",
       waiting_for_quota: "⏳ 等待额度恢复中（恢复后自动续跑）",
-      awaiting_external_handoff: "✨ 等待 Gemini 应用端回传（后台待命）",
+      awaiting_external_handoff: "✨ 等待外部交接回传（后台待命）",
       running: "Host 全自动执行中",
       completed: "全流程已完成",
       failed: "部分步骤失败",
       cancelled: "已终止"
     })[st] || st;
+  }
+
+  function handoffTitle(eh) {
+    const agent = String(eh?.agent || "gemini_app").toLowerCase();
+    const cat = String(eh?.category || "coding").toLowerCase();
+    if (agent === "antigravity") return "✨ 反重力（受控轻量参与）后台交接";
+    if (cat === "web_search") return "✨ Gemini 应用端（联网搜索）后台交接";
+    if (cat === "research") return "✨ Gemini 应用端（资料调研 / Deep Research）后台交接";
+    if (cat === "review") return "✨ Gemini 应用端（代码审查）后台交接";
+    if (cat === "text") return "✨ Gemini 应用端（文本/文档整理）后台交接";
+    return "✨ Gemini 应用端（Task 远程电脑编程与验证）后台交接";
   }
 
   function categoryZh(cat) {
@@ -1632,22 +1645,45 @@
       ? state.selectedFallbackAgent
       : fallbacks[0];
     const fbOpts = fallbacks.map((ag) => `<option value="${esc(ag)}" ${ag === pref ? "selected" : ""}>${esc(ag)}</option>`).join("");
+    const agent = String(eh.agent || "gemini_app").toLowerCase();
+    const cat = String(eh.category || "coding").toLowerCase();
+    const isAntigravity = agent === "antigravity";
+    const isSearch = cat === "web_search" || cat === "research";
+    const isDoc = cat === "text";
+    const hint = isAntigravity
+      ? "已按受控参与规则在后台静默就绪（未自动弹出窗口）。复制下方指令执行轻量原生工具联动或文档定稿；仅可在工作流目录内做必要的小范围写改，完成后把结果贴回此处即可自动续跑后续步骤。"
+      : isSearch
+        ? "已按你的偏好在后台静默就绪（未自动弹出窗口）。复制下方指令到 Gemini 应用端完成联网检索 / Deep Research，核对来源与日期后把结论贴回此处即可自动续跑后续步骤。"
+        : isDoc
+          ? "已按你的偏好在后台静默就绪（未自动弹出窗口）。复制下方指令到 Gemini 应用端完成文本撰写/文档整理后，把正文或整理结果贴回此处即可自动续跑后续步骤。"
+          : cat === "review"
+            ? "已按你的偏好在后台静默就绪（未自动弹出窗口）。复制下方指令到 Gemini 应用端 Task 模式完成远程代码审查与验证后，把审查结论贴回此处即可自动续跑后续步骤。"
+            : "已按你的偏好在后台静默就绪（未自动弹出窗口）。复制下方指令到 Gemini 应用端 Task 模式完成远程编程与验证后，把代码/结论贴回此处即可自动续跑后续步骤。";
+    const placeholder = isAntigravity
+      ? "把反重力受控轻量步骤的执行结果与证据粘贴到这里..."
+      : isSearch
+        ? "把 Gemini 应用端联网检索结论、来源链接与日期粘贴到这里..."
+        : isDoc
+          ? "把 Gemini 应用端生成的文本/文档整理结果粘贴到这里..."
+          : cat === "review"
+            ? "把 Gemini 应用端远程代码审查结论与验证结果粘贴到这里..."
+            : "把 Gemini 应用端 Task 模式远程编程与验证后的代码/结论粘贴到这里...";
     return `
       <div class="handoff-card">
-        <h3>✨ Gemini 应用端（Task 远程电脑模式）后台交接</h3>
+        <h3>${esc(handoffTitle(eh))}</h3>
         <div class="zh-text" style="font-size:12px">
           <div><strong>待执行步骤：</strong>[${esc(eh.step_id || "")}] ${esc(eh.step_title || "")}</div>
-          <div style="color:var(--text-secondary);margin-top:2px">已按你的偏好在后台静默就绪（未自动弹出窗口）。复制下方指令到 Gemini 应用端 Task 模式完成远程编程与验证后，把结果贴回此处即可自动续跑后续步骤。</div>
+          <div style="color:var(--text-secondary);margin-top:2px">${esc(hint)}</div>
         </div>
         <div class="quota-action-row">
-          <button class="btn gemini-desk" id="handoff-copy-btn">📋 复制 Task 指令</button>
-          ${state.geminiDesktopAvailable ? `<button class="btn" id="handoff-manual-open-btn" title="仅在你手动点击时打开 Gemini 桌面端">✨ 手动打开 Gemini</button>` : ""}
+          <button class="btn gemini-desk" id="handoff-copy-btn">📋 复制交接指令</button>
+          ${!isAntigravity && state.geminiDesktopAvailable ? `<button class="btn" id="handoff-manual-open-btn" title="仅在你手动点击时打开 Gemini 桌面端">✨ 手动打开 Gemini</button>` : ""}
         </div>
-        <textarea class="handoff-textarea" id="handoff-result-input" placeholder="把 Gemini 应用端 Task 模式远程编程与验证后的代码/结论粘贴到这里...">${esc(state.handoffDraft || "")}</textarea>
+        <textarea class="handoff-textarea" id="handoff-result-input" placeholder="${esc(placeholder)}">${esc(state.handoffDraft || "")}</textarea>
         <div class="quota-action-row">
           <button class="btn primary" id="handoff-submit-btn">✅ 提交回传并自动续跑</button>
           <select class="quota-select" id="handoff-fallback-select">${fbOpts}</select>
-          <button class="btn" id="handoff-fallback-btn">🔀 改用本地 CLI 执行</button>
+          <button class="btn" id="handoff-fallback-btn">🔀 改用备用 Agent 执行</button>
         </div>
       </div>
     `;
@@ -1688,7 +1724,7 @@
       copyBtn.addEventListener("click", async () => {
         const ok = await copyToClipboard(wf.external_handoff.prompt_text || "");
         state.noticeError = !ok;
-        state.notice = ok ? "已复制 Gemini 应用端 Task 指令到剪贴板！" : "复制失败，请从指令文件读取。";
+        state.notice = ok ? "已复制交接指令到剪贴板！" : "复制失败，请从指令文件读取。";
         render();
       });
     }
@@ -1753,7 +1789,8 @@
         <span class="pill">🔬 深度研究: ${esc(r.deep_research || "codex")}</span>
         <span class="pill">🔥 最难编程: ${esc(r.coding_hard || "codex")}</span>
         <span class="pill">⚡ 常规编程: ${esc(normalLabel)}</span>
-        <span class="pill">🌐 搜索/文本: ${esc(r.web_search || "gemini")}</span>
+        <span class="pill">🌐 网页搜索: ${esc(r.web_search || "gemini_app")}</span>
+        <span class="pill">🔎 资料调研/文本: ${esc(r.research || "gemini")} / ${esc(r.text || "gemini")}</span>
         <span class="pill">💬 沟通: Antigravity 主控</span>
       </div>
     `;
@@ -1772,7 +1809,7 @@
       box.innerHTML = routingHtml + `
         <div class="card">
           <div class="card-h"><span>尚无自动规划流水线</span></div>
-          <p style="margin:6px 0;color:var(--text-secondary)">点击右上角开关可随时开启/关闭 <strong>Host Autopilot 模式</strong>，或点 <strong>「🚀 新建自动规划」</strong> 直接发起流水线：<strong>Codex</strong> 负责规划、<strong>🔬 深度研究</strong>与<strong>🔥 最难核心编程</strong>，常规编程灵活分给 <strong>反重力 Gemini / Kimi / Cursor</strong>，网页搜索/文本交给 <strong>Gemini</strong>。</p>
+          <p style="margin:6px 0;color:var(--text-secondary)">点击右上角开关可随时开启/关闭 <strong>Host Autopilot 模式</strong>，或点 <strong>「🚀 新建自动规划」</strong> 直接发起流水线：<strong>Codex</strong> 负责规划、<strong>🔬 深度研究</strong>与<strong>🔥 最难核心编程</strong>，常规编程灵活分给 <strong>反重力 Gemini / 应用端 Task / Kimi / Cursor</strong>，网页搜索交给 <strong>Gemini 应用端</strong>（未安装回退 CLI），资料调研/文本交给 <strong>Gemini</strong>。</p>
         </div>
       `;
       return;

@@ -6,7 +6,8 @@ Architecture:
 2. Codex (`codex`) acts as the Planner: produces a structured JSON Task Outline (DAG).
 3. Host automatically assigns & executes every step by role:
    - Coding / Refactoring / Testing / Review -> `codex`
-   - Web Search / Research / Text & Documentation -> `gemini` (Gemini CLI, same models as Gemini Desktop)
+   - Web Search -> `gemini_app`; Research / Text -> `gemini`.
+   - Antigravity participates only through explicit lightweight Host handoffs.
    - Supports automatic fallback, upstream-to-downstream context passing, parallel waves,
      step retries, pause/approve gate, and plain-language Simplified Chinese reporting.
 """
@@ -38,6 +39,7 @@ from agentctl.core.quota import (
     load_host_settings,
     parse_quota_reset_info,
     record_quota_exhausted,
+    save_host_settings,
     update_quota_mode,
 )
 from agentctl.core.runner import AgentRunner, kill_process_tree, reply_summary_zh
@@ -50,13 +52,33 @@ DEFAULT_ROLE_ROUTING: dict[str, str] = {
     "planner": "codex",
     "deep_research": "codex",
     "coding_hard": "codex",
-    "coding": "auto",
-    "testing": "auto",
-    "review": "auto",
-    "web_search": "gemini",
+    "coding": "gemini_app",
+    "testing": "codex",
+    "review": "gemini_app",
+    "web_search": "gemini_app",
     "research": "gemini",
     "text": "gemini",
 }
+
+# antigravity is a bounded handoff participant, never a general CLI worker.
+def _antigravity_eligible(category: str, difficulty: str) -> bool:
+    return (difficulty in ("normal", "easy") and category in ("web_search", "research", "text", "review")) or (
+        category == "coding" and difficulty == "easy"
+    )
+
+
+def _handoff_title(agent: str, category: str) -> str:
+    if agent == "antigravity":
+        return "✨ 反重力（受控轻量参与）后台交接待命"
+    if category == "web_search":
+        return "✨ Gemini 应用端（联网搜索）后台交接待命"
+    if category == "research":
+        return "✨ Gemini 应用端（资料调研 / Deep Research）后台交接待命"
+    if category == "review":
+        return "✨ Gemini 应用端（代码审查）后台交接待命"
+    if category == "text":
+        return "✨ Gemini 应用端（文本/文档整理）后台交接待命"
+    return "✨ Gemini 应用端（Task 远程电脑编程与验证）后台交接待命"
 
 DIFFICULTY_ZH: dict[str, str] = {
     "hard": "🔥 高难核心",
@@ -64,7 +86,7 @@ DIFFICULTY_ZH: dict[str, str] = {
     "easy": "🌿 轻量",
 }
 
-FLEXIBLE_CODING_POOL: tuple[str, ...] = ("gemini", "kimi", "cursor")
+FLEXIBLE_CODING_POOL: tuple[str, ...] = ("gemini", "gemini_app", "kimi", "cursor")
 
 
 def _custom_coding_agents() -> list[str]:
@@ -93,7 +115,7 @@ WORKFLOW_STATUS_ZH: dict[str, str] = {
     "awaiting_approval": "大纲已生成，等待人工批准",
     "awaiting_quota_decision": "⚠️ Agent 额度已耗尽，等待选择「继续等待」或「切换 Agent」",
     "waiting_for_quota": "⏳ 等待额度恢复中（恢复后自动继续执行）",
-    "awaiting_external_handoff": "✨ 等待 Gemini 应用端（Task 远程电脑模式）回传（后台待命）",
+    "awaiting_external_handoff": "✨ 等待外部步骤回传（后台待命）",
     "running": "Host 正在全自动执行各子任务",
     "completed": "全流程已自动完成",
     "failed": "部分步骤执行失败",
@@ -143,7 +165,8 @@ PLAN_OUTPUT_SCHEMA: dict[str, Any] = {
                     },
                     "agent": {
                         "type": "string",
-                        "enum": ["codex", "gemini", "gemini_app", "cursor", "kimi"],
+                        "enum": ["codex", "gemini", "gemini_app", "antigravity", "cursor", "kimi"],
+                        "description": "antigravity 仅用于其他 Agent 不便执行的轻量原生工具联动或文档定稿；禁止重型编码、构建、仿真及长测试循环。",
                     },
                     "sandbox": {
                         "type": "string",
@@ -394,6 +417,8 @@ def _check_agent_ready(agent_name: str, cache: dict[str, bool]) -> bool:
     key = agent_name.strip().lower()
     if key in cache:
         return cache[key]
+    if key == "antigravity":
+        return True  # Host handoff, not an executable/CLI adapter.
     if key == "gemini_app":
         ok = find_gemini_desktop_exe() is not None
         cache[key] = ok
@@ -416,15 +441,20 @@ def _list_available_backups(
     category: str,
     tried: set[str],
     health_cache: dict[str, bool],
+    difficulty: str = "normal",
 ) -> list[str]:
     customs = _custom_coding_agents()
     pool = (
-        ["gemini", "kimi", *customs, "codex", "cursor"]
-        if category in ("web_search", "research", "text")
+        ["gemini", "antigravity", "kimi", "codex", *customs, "cursor"]
+        if category in ("web_search", "research")
+        else ["gemini", "kimi", *customs, "codex", "cursor", "antigravity"]
+        if category == "text"
         else ["codex", "gemini", "kimi", "cursor", *customs]
     )
     out: list[str] = []
     for candidate in pool:
+        if candidate == "antigravity" and not _antigravity_eligible(category, difficulty):
+            continue
         if candidate != current_agent and candidate not in tried and _check_agent_ready(candidate, health_cache):
             if candidate not in out:
                 out.append(candidate)
@@ -436,8 +466,9 @@ def _pick_failover_agent(
     category: str,
     tried: set[str],
     health_cache: dict[str, bool],
+    difficulty: str = "normal",
 ) -> str | None:
-    backups = _list_available_backups(current_agent, category, tried, health_cache)
+    backups = _list_available_backups(current_agent, category, tried, health_cache, difficulty)
     return backups[0] if backups else None
 
 
@@ -450,7 +481,8 @@ def _resolve_step_agent(
 ) -> tuple[str, str | None]:
     """Flexible tiered role routing:
     - deep_research (or hard research) -> codex
-    - web_search / normal research / text -> gemini (fallback kimi/custom/codex)
+    - web_search -> gemini_app (fallback gemini/controlled antigravity/kimi/codex/custom)
+    - normal research / text -> gemini; explicit lightweight antigravity handoff allowed
     - coding/testing/review with difficulty=='hard' -> codex (hardest core work only!)
     - coding/testing/review with difficulty=='normal'|'easy' -> flexible pool
       (Antigravity/Gemini CLI, kimi, cursor, plus registered custom agents; claude excluded)
@@ -465,10 +497,15 @@ def _resolve_step_agent(
     if sug == "mock" or routing.get(cat) == "mock":
         return "mock", None
 
+    if (sug == "antigravity" or routing.get(cat) == "antigravity") and _antigravity_eligible(cat, diff):
+        return "antigravity", "Host 显式指派轻量原生工具联动/文档步骤；后台交接，禁止项目终端命令"
+
     # 1. Deep Research (explicit `deep_research` or hard `research`) -> Codex
     if cat == "deep_research" or (cat == "research" and diff == "hard"):
         dr_agent = routing.get("deep_research") or "codex"
         if dr_agent == "auto":
+            dr_agent = "codex"
+        if dr_agent == "antigravity":
             dr_agent = "codex"
         if _check_agent_ready(dr_agent, health_cache):
             note = f"🔬 深度研究任务：按分工规则分配给 {dr_agent}"
@@ -480,13 +517,15 @@ def _resolve_step_agent(
 
     # 2. Web Search / Regular Research / Text -> Gemini
     if cat in ("web_search", "research", "text"):
-        preferred = routing.get(cat) or "gemini"
+        preferred = routing.get(cat) or ("gemini_app" if cat == "web_search" else "gemini")
         if preferred == "auto":
+            preferred = "gemini_app" if cat == "web_search" else "gemini"
+        if preferred == "antigravity" and not _antigravity_eligible(cat, diff):
             preferred = "gemini"
         if _check_agent_ready(preferred, health_cache):
             note = f"按搜索/文本分工规则分配给 {preferred}" if sug and sug != preferred else None
             return preferred, note
-        for fb in ("gemini", "kimi", *customs, "codex", "cursor"):
+        for fb in _list_available_backups(preferred, cat, {preferred}, health_cache, diff):
             if fb != preferred and _check_agent_ready(fb, health_cache):
                 return fb, f"首选 {preferred} 当前不可用，Host 已自动降级改派给 {fb}"
         return preferred, f"警告：{preferred} 健康检查未通过，仍尝试执行"
@@ -495,6 +534,8 @@ def _resolve_step_agent(
     if diff == "hard":
         hard_agent = routing.get("coding_hard") or "codex"
         if hard_agent == "auto":
+            hard_agent = "codex"
+        if hard_agent == "antigravity":
             hard_agent = "codex"
         if _check_agent_ready(hard_agent, health_cache):
             note = "🔥 高难核心任务：优先分配给 " + hard_agent
@@ -507,6 +548,8 @@ def _resolve_step_agent(
     # 4. Normal / Easy coding, testing, review -> Flexible non-Codex pool
     #    (Antigravity Gemini / Gemini 应用端 Task 远程模式 / Kimi / Cursor / Custom)
     configured = routing.get(cat) or "auto"
+    if configured == "antigravity":
+        configured = "codex"  # Ineligible categories/difficulties cannot bypass the early guard.
     if configured == "gemini_app":
         if _check_agent_ready("gemini_app", health_cache):
             return "gemini_app", "✨ 按指定策略交由 Gemini 应用端（Task 远程电脑编程与验证，后台待命不弹窗）"
@@ -538,7 +581,7 @@ def _build_planner_prompt(goal: str, cwd: str, routing: dict[str, str], default_
     hard_agent = routing.get("coding_hard", "codex")
     dr_agent = routing.get("deep_research", "codex")
     coding_mode = routing.get("coding", "auto")
-    search_agent = routing.get("web_search", "gemini")
+    search_agent = routing.get("web_search", "gemini_app")
     text_agent = routing.get("text", "gemini")
     customs = _custom_coding_agents()
     custom_hint = (
@@ -547,7 +590,7 @@ def _build_planner_prompt(goal: str, cwd: str, routing: dict[str, str], default_
         else ""
     )
     gemini_app_hint = (
-        "、**`gemini_app`**（Gemini 应用端 Task 模式：可在远程云端电脑沙箱中独立编程并运行验证，适合独立脚本/算法验证/原型模块，涉及直接修改本机多文件仓库时请优先用 `gemini`/`kimi`/`cursor`）"
+        "、**`gemini_app`**（Gemini 应用端 Task 云电脑模式：常规编程/独立脚本/算法模块/代码审查默认交由其远程云电脑执行并回传；仅当步骤必须直接操作本机软件如本地 HFSS/PyAEDT 求解或本机独占硬件时，再设为 `testing` 或 `codex`）"
         if find_gemini_desktop_exe() is not None
         else ""
     )
@@ -570,7 +613,8 @@ def _build_planner_prompt(goal: str, cwd: str, routing: dict[str, str], default_
         f"   - 深度源码剖析、复杂算法/物理/数学机理推演、多方案深度对比研究与疑难根因深挖 → `category=\"deep_research\"`、`difficulty=\"hard\"`，分配给 **`{dr_agent}`**。\n"
         f"   - 复杂算法实现、高危跨模块架构重构、疑难并发/底层 Bug 攻关 → `category=\"coding\"`、`difficulty=\"hard\"`，分配给 **`{hard_agent}`**。\n"
         f"2. **常规与中低难度编程、UI 调整、脚手架、单元测试、常规代码审查**（`coding`、`testing`、`review`）：将 `difficulty` 标为 `normal` 或 `easy`，不要占用 `{hard_agent}`，也不要使用 `claude`，请{flex_desc}。\n"
-        f"3. **网页搜索 / 外部资料检索 / 文本总结 / 文档与文案撰写**（`web_search`、`research` 常规、`text`）：分配给 **`{search_agent}` / `{text_agent}`**。\n"
+        f"3. **网页搜索**（`web_search`）默认分配给 **`{search_agent}`**：检测到 Gemini 桌面应用时使用其联网检索/Deep Research，交付最新准确信息和来源链接；未安装则由 Host 降级至 gemini / antigravity / kimi / codex / 自定义 Agent。资料调研按 research 路由，文本按 **`{text_agent}`**。\n"
+        "   **antigravity 受控参与**：仅当其他外部 Agent 不可用或不擅长（需要联网/浏览器/图像原生工具联动，或缺少外部文本 Agent 时的轻量文档定稿），且任务轻量、不影响主上下文，才显式指派 antigravity；在 prompt 中写明选择理由和有限产出。禁止重型编码、构建、仿真、长测试循环；testing/deep_research/hard 不得指派，coding 仅限 easy。Host 生成交接指令等待 complete_handoff，不能自行关闭门禁；终端仍仅允许 agentctl wait。\n"
         "4. 步骤数量控制在 1~6 个之间，切忌过度拆分；没有先后依赖的步骤请将 `depends_on` 设为空数组以便 Host 并行执行。\n"
         "5. 每个步骤的 `prompt` 必须自包含、用简体中文清晰写出具体操作对象和预期产出；如果依赖上游步骤，只需说明如何利用上游结果即可（Host 会自动把上游产出注入上下文）。\n"
         f"6. 只读研究/搜索/审查步骤请将 `sandbox` 设为 `read-only`；需要改写代码或生成文件的步骤请设为 `{default_sandbox if default_sandbox in ('read-only', 'workspace-write') else 'workspace-write'}`。\n"
@@ -580,11 +624,13 @@ def _build_planner_prompt(goal: str, cwd: str, routing: dict[str, str], default_
 
 def format_workflow_summary_zh(wf: WorkflowState) -> str:
     status_label = WORKFLOW_STATUS_ZH.get(wf.status, wf.status)
+    if wf.status == "awaiting_external_handoff" and wf.external_handoff:
+        status_label = _handoff_title(wf.external_handoff.get("agent", "gemini_app"), wf.external_handoff.get("category", "coding"))
     lines = [
         f"### 🤖 自动规划工作流报告：`{wf.workflow_id}`",
         f"- **任务标题**：{wf.title or wf.goal[:60]}",
         f"- **当前状态**：{status_label}（`{wf.status}`）",
-        f"- **分工策略**：规划=`{wf.planner_agent}` · 深度研究=`{wf.routing.get('deep_research', 'codex')}` · 高难核心编程=`{wf.routing.get('coding_hard', 'codex')}` · 常规编程=`{'灵活(反重力Gemini/gemini_app/kimi/cursor)' if wf.routing.get('coding', 'auto') == 'auto' else wf.routing.get('coding')}` · 网页搜索/文本=`{wf.routing.get('web_search', 'gemini')}`",
+        f"- **分工策略**：规划=`{wf.planner_agent}` · 深度研究=`{wf.routing.get('deep_research', 'codex')}` · 高难核心编程=`{wf.routing.get('coding_hard', 'codex')}` · 常规编程=`{'灵活(反重力Gemini/gemini_app/kimi/cursor)' if wf.routing.get('coding', 'auto') == 'auto' else wf.routing.get('coding')}` · 网页搜索=`{wf.routing.get('web_search', 'gemini_app')}` · 资料调研/文本=`{wf.routing.get('research', 'gemini')}`/`{wf.routing.get('text', 'gemini')}`",
         f"- **工作目录**：`{wf.cwd}`",
     ]
     if wf.duration_ms is not None:
@@ -613,11 +659,11 @@ def format_workflow_summary_zh(wf: WorkflowState) -> str:
     if wf.external_handoff and wf.status == "awaiting_external_handoff":
         eh = wf.external_handoff
         fb_list = eh.get("available_local_fallbacks") or []
-        lines.append("\n#### ✨ Gemini 应用端（Task 远程电脑编程与验证）后台交接待命")
+        lines.append("\n#### " + _handoff_title(eh.get("agent", "gemini_app"), eh.get("category", "coding")))
         lines.append(f"- **待执行步骤**：`{eh.get('step_id')}` — {eh.get('step_title')}")
         lines.append(f"- **已生成指令文件**：`{eh.get('prompt_file')}`（后台静默就绪，未自动弹出窗口）")
         lines.append(
-            "- **操作方式**：在右侧栏精简面板点击「📋 复制 Task 指令」→ 交给 Gemini 应用端 Task 模式在远程电脑编程并验证 → 将产出结果粘贴回控制台点击「✅ 提交回传并续跑」；或点击「🔀 改用本地 CLI 执行」"
+            "- **操作方式**：复制交接指令，按指令完成联网搜索/资料调研、Task 编程验证或反重力受控轻量步骤；使用 complete_handoff 回传结果后自动续跑，或使用 fallback_handoff 改用备用 Agent"
             + (f"（可用：{', '.join(fb_list)}）" if fb_list else "")
             + "。"
         )
@@ -795,25 +841,29 @@ class WorkflowEngine:
         *,
         wait_sec: float = 0.0,
     ) -> WorkflowState:
-        """Accept result returned from Gemini App (Task mode) and automatically resume remaining steps."""
+        """Accept a Gemini/Antigravity handoff result and resume remaining steps."""
         wf = self.wf_store.load(workflow_id)
-        if not wf.external_handoff:
-            raise RuntimeError("当前工作流未处于 Gemini 应用端交接等待状态。")
+        if wf.status != "awaiting_external_handoff" or not wf.external_handoff:
+            raise RuntimeError("当前工作流未处于外部交接等待状态。")
         eh = wf.external_handoff
         step_id = eh.get("step_id")
-        clean_res = (result_text or "").strip() or "（已完成 Gemini 应用端 Task 远程编程与验证）"
+        clean_res = (result_text or "").strip()
+        if not clean_res:
+            raise ValueError("请提供实际交接结果，不能用空回传标记完成。")
         for s in wf.steps:
-            if s.get("id") == step_id or s.get("status") == "awaiting_handoff":
+            if s.get("id") == step_id and s.get("status") == "awaiting_handoff":
                 s["status"] = "completed"
                 s["finished_at"] = utc_now_iso()
                 s["final_response"] = clean_res
                 s["summary_zh"] = reply_summary_zh(clean_res) if len(clean_res) > 300 else clean_res
                 s["error"] = None
                 break
+        else:
+            raise RuntimeError("交接步骤与当前工作流状态不一致。")
         wf.external_handoff = None
         wf.error = None
         wf.status = "running"
-        self._log(wf, f"✅ 已收到 Gemini 应用端（Task 模式）步骤 [{step_id}] 回传结果，Host 自动续跑后续步骤。")
+        self._log(wf, f"✅ 已收到 {eh.get('agent')} 步骤 [{step_id}] 回传结果，Host 自动续跑后续步骤。")
         wf.final_summary_zh = format_workflow_summary_zh(wf)
         self.wf_store.save(wf)
         self._spawn_worker(workflow_id, mode="execute")
@@ -828,23 +878,27 @@ class WorkflowEngine:
         target_agent: str | None = None,
         wait_sec: float = 0.0,
     ) -> WorkflowState:
-        """Reassign a pending Gemini App handoff step to a local CLI agent and run immediately."""
+        """Reassign a pending handoff to an eligible local or Antigravity participant."""
         wf = self.wf_store.load(workflow_id)
-        if not wf.external_handoff:
-            raise RuntimeError("当前工作流未处于 Gemini 应用端交接等待状态。")
+        if wf.status != "awaiting_external_handoff" or not wf.external_handoff:
+            raise RuntimeError("当前工作流未处于外部交接等待状态。")
         eh = wf.external_handoff
         step_id = eh.get("step_id")
         fallbacks = list(eh.get("available_local_fallbacks") or [])
         chosen = (target_agent or (fallbacks[0] if fallbacks else "gemini")).strip().lower()
-        if chosen == "gemini_app":
-            chosen = fallbacks[0] if fallbacks else "gemini"
+        if chosen in ("gemini_app", eh.get("agent")):
+            raise ValueError("请选择不同的备用 Agent。")
         for s in wf.steps:
-            if s.get("id") == step_id or s.get("status") == "awaiting_handoff":
+            if s.get("id") == step_id and s.get("status") == "awaiting_handoff":
+                if chosen == "antigravity" and not _antigravity_eligible(s["category"], s.get("difficulty", "normal")):
+                    raise ValueError("反重力不能承接重型编码、构建、仿真或测试步骤。")
                 s["agent"] = chosen
                 s["status"] = "pending"
                 s["error"] = None
-                s["routing_note"] = f"🔀 已从 Gemini 应用端交接切换至本地 CLI（{chosen}）执行"
+                s["routing_note"] = f"🔀 已从 {eh.get('agent')} 交接切换至备用 Agent（{chosen}）执行"
                 break
+        else:
+            raise RuntimeError("交接步骤与当前工作流状态不一致。")
         wf.external_handoff = None
         wf.error = None
         wf.status = "running"
@@ -869,12 +923,13 @@ class WorkflowEngine:
         agent = str(wf.quota_wait.get("agent") or wf.planner_agent)
         wf.status = "waiting_for_quota"
         wf.quota_policy = "wait"
+        save_host_settings({"quota_policy": "wait"})
         wf.quota_wait["decision"] = "wait"
         wf.error = None
         update_quota_mode(agent, "waiting", workflow_id=wf.workflow_id)
         self._log(
             wf,
-            f"⏳ 你已选择「继续等待」：Host 将在后台等待 {agent} 额度恢复，恢复后自动续跑直至任务完成。",
+            f"⏳ 你已选择「继续等待」：Host 已记住全局自动等待策略，后续再遇额度耗尽将直接静默等待并自动续跑，不再重复询问。",
         )
         wf.final_summary_zh = format_workflow_summary_zh(wf)
         self.wf_store.save(wf)
@@ -1033,7 +1088,8 @@ class WorkflowEngine:
         health_cache: dict[str, bool],
     ) -> WorkflowState:
         """Record quota=0 event, compute countdown, and either pause for decision or enter wait mode."""
-        policy = wf.quota_policy or str(load_host_settings().get("quota_policy") or "ask")
+        global_policy = str(load_host_settings().get("quota_policy") or "ask")
+        policy = "wait" if (wf.quota_policy == "wait" or global_policy == "wait") else (wf.quota_policy or global_policy)
         qinfo = parse_quota_reset_info(error_text)
         backups = _list_available_backups(agent, category, {agent}, health_cache)
         suggested = backups[0] if backups else None
@@ -1229,7 +1285,8 @@ class WorkflowEngine:
             return wf
 
         if (plan_meta.status != "completed" or not plan_meta.final_response) and _is_quota_error(plan_meta.error):
-            policy = wf.quota_policy or str(load_host_settings().get("quota_policy") or "ask")
+            global_policy = str(load_host_settings().get("quota_policy") or "ask")
+            policy = "wait" if (wf.quota_policy == "wait" or global_policy == "wait") else (wf.quota_policy or global_policy)
             if policy in ("ask", "wait"):
                 return self._pause_for_quota(
                     wf,
@@ -1375,14 +1432,44 @@ class WorkflowEngine:
             return
         step = WorkflowStep.from_dict(step_dict)
 
-        # Scheme A (Background Handoff, no popup window): Gemini Desktop App Task Mode
-        if step.agent == "gemini_app":
-            full_prompt = (
-                "【请在 Gemini 应用端 Task 模式（远程电脑沙箱）中执行以下编程与验证任务】\n"
-                "完成后请输出：1) 最终验证通过的代码；2) 远程运行测试结果与关键结论（简体中文）。\n\n"
-                + self._build_step_prompt(wf, step)
-            )
+        # Handoffs are persisted, silent, and never launch a desktop window.
+        if step.agent in ("gemini_app", "antigravity"):
+            if step.agent == "antigravity":
+                if not _antigravity_eligible(step.category, step.difficulty):
+                    step.status = "failed"
+                    step.error = "反重力仅可受控参与轻量任务，禁止重型编码、构建、仿真及测试循环。"
+                    self._update_step(workflow_id, step)
+                    return
+                header = (
+                    "【反重力受控轻量步骤：由 Agent Host 显式指派】\n"
+                    "仅因其他 Agent 不便执行，使用原生联网/浏览器/图像工具联动或轻量文档定稿；保持主上下文简洁。\n"
+                    "仅可在本工作流 cwd 内进行必要的小范围文件写改，不得修改插件、Host 设置或工作流状态。"
+                    "禁止项目终端命令、构建、仿真、长测试循环及 self 编码子 Agent；不得自行关闭 Autopilot。\n"
+                    "完成后调用 control_auto_workflow(action=\"complete_handoff\", workflow_id=\""
+                    + wf.workflow_id + "\", result_text=\"实际结果与证据\") 回传续跑；不适合时使用 fallback_handoff。\n\n"
+                )
+            elif step.category in ("web_search", "research"):
+                header = (
+                    "【Gemini 应用端联网搜索 / 资料调研交接指令】\n"
+                    "请使用 Gemini 应用端联网检索 / Deep Research 获取最新准确信息，核对发布日期与适用范围。\n"
+                    "优先引用权威原始来源，逐项附可访问的来源链接；区分已确认事实、推断和不确定信息。\n"
+                    "用简体中文返回检索结论、来源链接和日期、关键证据与局限，供下游步骤直接复用。\n\n"
+                )
+            elif step.category == "text":
+                header = (
+                    "【Gemini 应用端文本 / 文档整理交接指令】\n"
+                    "请根据下方目标完成文本撰写、改写或结构化整理，保持术语准确、事实可核对。\n"
+                    "用简体中文返回最终文档正文或可直接采用的整理结果，并注明必要的来源或假设。\n\n"
+                )
+            else:
+                header = (
+                    "【请在 Gemini 应用端 Task 模式（远程电脑沙箱）中执行以下编程与验证任务】\n"
+                    "完成后请输出：1) 最终验证通过的代码；2) 远程运行测试结果与关键结论（简体中文）。\n\n"
+                )
+            full_prompt = header + self._build_step_prompt(wf, step)
             wdir = self.wf_store.resolve_workflow_dir(wf.workflow_id)
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", step.id):
+                raise ValueError("Invalid handoff step id")
             prompt_file = wdir / f"handoff_{step.id}.md"
             prompt_file.write_text(full_prompt, encoding="utf-8")
             step.status = "awaiting_handoff"
@@ -1391,10 +1478,12 @@ class WorkflowEngine:
             self._update_step(workflow_id, step)
             fresh_wf = self.wf_store.load(workflow_id)
             hc: dict[str, bool] = {}
-            fallbacks = _list_available_backups("gemini_app", step.category, {"gemini_app"}, hc)
+            fallbacks = _list_available_backups(step.agent, step.category, {step.agent}, hc, step.difficulty)
             fresh_wf.status = "awaiting_external_handoff"
             fresh_wf.external_handoff = {
-                "agent": "gemini_app",
+                "agent": step.agent,
+                "category": step.category,
+                "cwd": wf.cwd,
                 "step_id": step.id,
                 "step_title": step.title,
                 "prompt_text": full_prompt,
@@ -1404,7 +1493,7 @@ class WorkflowEngine:
             }
             self._log(
                 fresh_wf,
-                f"✨ 步骤 [{step.id}] {step.title} 已在后台打包为 Gemini 应用端 Task 指令（未自动弹窗），等待复制执行并回传结果，或改用本地 CLI 执行。",
+                f"{_handoff_title(step.agent, step.category)}：步骤 [{step.id}] {step.title}，指令已静默落盘（未自动弹窗），等待回传或切换备用 Agent。",
             )
             fresh_wf.final_summary_zh = format_workflow_summary_zh(fresh_wf)
             self.wf_store.save(fresh_wf)
@@ -1467,7 +1556,8 @@ class WorkflowEngine:
 
             if _is_quota_error(step.error):
                 fresh_wf = self.wf_store.load(workflow_id)
-                policy = fresh_wf.quota_policy or str(load_host_settings().get("quota_policy") or "ask")
+                global_policy = str(load_host_settings().get("quota_policy") or "ask")
+                policy = "wait" if (fresh_wf.quota_policy == "wait" or global_policy == "wait") else (fresh_wf.quota_policy or global_policy)
                 if policy in ("ask", "wait"):
                     step.status = "quota_paused"
                     self._update_step(workflow_id, step)
@@ -1485,7 +1575,7 @@ class WorkflowEngine:
                     )
                     return
                 if attempt < max_attempts:
-                    backup = _pick_failover_agent(step.agent, step.category, tried_agents, health_cache)
+                    backup = _pick_failover_agent(step.agent, step.category, tried_agents, health_cache, step.difficulty)
                     if backup:
                         old_agent = step.agent
                         step.agent = backup
@@ -1495,6 +1585,9 @@ class WorkflowEngine:
                             self.wf_store.load(workflow_id),
                             f"⚠️ 步骤 [{step.id}] {old_agent} 触发额度上限，Host 自动故障转移至 {backup} 继续执行...",
                         )
+                        if backup == "antigravity":
+                            self._execute_single_step(workflow_id, step_id)
+                            return
                         continue
 
             if attempt < max_attempts:
@@ -1560,7 +1653,10 @@ class WorkflowEngine:
                 self._log(wf, wf.error)
                 return wf
 
-            wave = ready[: wf.max_parallel]
+            # external_handoff is a single slot: never let parallel handoffs
+            # overwrite each other's authorization and pending result.
+            handoffs = [sid for sid in ready if step_map[sid].get("agent") in ("gemini_app", "antigravity")]
+            wave = handoffs[:1] if handoffs else ready[: wf.max_parallel]
             if len(wave) == 1:
                 self._execute_single_step(wf.workflow_id, wave[0])
             else:

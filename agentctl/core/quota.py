@@ -238,7 +238,12 @@ def parse_quota_reset_info(error_text: str | None, *, now: datetime | None = Non
             base_now = ref_now.astimezone(tz)
             dt = base_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if dt <= base_now:
-                dt += timedelta(days=1)
+                # If the reset clock time just passed (within 10 min), the backend
+                # window is rolling over now; retry shortly instead of rolling +24h.
+                if (base_now - dt) <= timedelta(minutes=10):
+                    dt = base_now + timedelta(seconds=60)
+                else:
+                    dt += timedelta(days=1)
             dt_local = dt.astimezone(ref_now.tzinfo)
             rem = max(0, int((dt_local - ref_now).total_seconds()))
             result.update(

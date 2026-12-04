@@ -1,0 +1,15 @@
+{
+  "agent-host-autopilot-gate": {
+    "SessionStart": [
+      {"type": "command", "command": "python -B -S hooks/autopilot_gate.py", "timeout": 5}
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {"type": "command", "command": "python -B -S hooks/autopilot_gate.py", "timeout": 5}
+        ]
+      }
+    ]
+  }
+}
