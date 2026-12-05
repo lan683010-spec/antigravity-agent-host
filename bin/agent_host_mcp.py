@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import sys
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -398,7 +399,21 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "auto_execute": {
                     "type": "boolean",
-                    "description": "If true (default, saves maximum tokens), Host executes all planned steps automatically after outline generation. If false, pauses at awaiting_approval for user review.",
+                    "description": "Optional explicit override. Omit to follow Host approval_mode (default 'complex': auto-pause complex tasks for user approval, auto-run simple 1-step tasks). Set false to force awaiting_approval.",
+                },
+                "approval_mode": {
+                    "type": "string",
+                    "enum": ["always"],
+                    "description": "Omit to inherit user policy, or require approval with 'always'.",
+                },
+                "planned_steps": {
+                    "type": "array",
+                    "description": "Optional structured division-of-labor steps drafted directly by the Main Agent (0 Codex planning quota). Each item: {id, title, category, difficulty, agent, sandbox, depends_on, prompt, acceptance, routing_note}.",
+                    "items": {"type": "object"},
+                },
+                "plan_summary_zh": {
+                    "type": "string",
+                    "description": "Optional concise Chinese summary of the Main Agent's difficulty assessment and delegation plan when planned_steps is supplied.",
                 },
                 "sandbox": {
                     "type": "string",
@@ -480,6 +495,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": [
                         "approve",
+                        "update_plan",
                         "retry",
                         "wait_quota",
                         "switch_agent",
@@ -497,6 +513,24 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Target workflow ID (required for workflow actions).",
                 },
+                "steps": {
+                    "type": "array",
+                    "description": "Full replacement step list for action='update_plan'.",
+                    "items": {"type": "object"},
+                },
+                "step_updates": {
+                    "type": "array",
+                    "description": "Partial per-step edits for action='update_plan', e.g. [{\"id\":\"step_2\",\"agent\":\"kimi\",\"skipped\":false}].",
+                    "items": {"type": "object"},
+                },
+                "plan_summary_zh": {
+                    "type": "string",
+                    "description": "Optional updated Chinese plan overview for action='update_plan'.",
+                },
+                "approve_after_update": {
+                    "type": "boolean",
+                    "description": "If true with action='update_plan', immediately approves and starts execution after applying edits.",
+                },
                 "target_agent": {
                     "type": "string",
                     "description": "Optional backup/local agent name when action='switch_agent' or 'fallback_handoff'.",
@@ -512,6 +546,11 @@ TOOLS: list[dict[str, Any]] = [
                 "compact_sidebar": {
                     "type": "boolean",
                     "description": "Enable/disable compact right-sidebar dock mode when action='set_settings'.",
+                },
+                "approval_mode": {
+                    "type": "string",
+                    "enum": ["complex", "always", "never"],
+                    "description": "Default approval strategy when action='set_settings': 'complex' (default), 'always', or 'never'.",
                 },
                 "quota_policy": {
                     "type": "string",
@@ -536,6 +575,21 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": {"ui": {"visibility": ["model", "app"]}},
     },
 ]
+
+# The MCP host exposes the panel capability only to the embedded app.
+_control = next(tool for tool in TOOLS if tool["name"] == "control_auto_workflow")
+_panel = deepcopy(_control)
+_panel.update(name="panel_workflow_control", title="用户面板审批与设置",
+              description="Apply a user's approval card or settings change.",
+              _meta={"ui": {"visibility": ["app"]}})
+_panel["inputSchema"]["properties"]["action"]["enum"] = ["update_plan", "approve", "set_settings"]
+for action in ("approve", "set_settings"):
+    _control["inputSchema"]["properties"]["action"]["enum"].remove(action)
+_control["inputSchema"]["properties"].pop("approve_after_update")
+_control["description"] = "Edit a pending plan or manage progress. Approval and settings require the user panel."
+for tool in (_panel, _control):
+    tool["inputSchema"]["properties"]["expected_revision"] = {"type": "integer", "minimum": 0}
+TOOLS.append(_panel)
 
 
 def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: AgentRunner) -> dict[str, Any]:
@@ -739,15 +793,20 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
             routing_overrides["research"] = ra
             routing_overrides["text"] = ra
 
+        if args.get("approval_mode") not in (None, "always"):
+            raise ValueError("模型仅可沿用用户审批策略或要求全部先审")
         wf = engine.start_workflow_async(
             goal=str(args["goal"]),
             cwd=str(cwd_path),
             title=args.get("title"),
-            auto_execute=bool(args.get("auto_execute", True)),
+            auto_execute=args.get("auto_execute") if "auto_execute" in args else None,
             default_sandbox=str(args.get("sandbox") or "workspace-write"),
             max_parallel=int(args.get("max_parallel") or 2),
             routing_overrides=routing_overrides or None,
             quota_policy=args.get("quota_policy"),
+            approval_mode=args.get("approval_mode"),
+            planned_steps=args.get("planned_steps"),
+            plan_summary_zh=args.get("plan_summary_zh"),
             wait_sec=float(args.get("wait_sec", 8.0)),
         )
         snap = _build_snapshot(ws_store)
@@ -781,8 +840,16 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
             "structuredContent": snap,
         }
 
-    if name == "control_auto_workflow":
+    if name in ("panel_workflow_control", "control_auto_workflow"):
         action = str(args["action"])
+        approve = args.get("approve_after_update", False)
+        if not isinstance(approve, bool):
+            raise ValueError("approve_after_update 必须为布尔值")
+        if name == "panel_workflow_control":
+            if action not in ("update_plan", "approve", "set_settings"):
+                raise ValueError("无效的面板操作")
+        elif action in ("approve", "set_settings") or approve:
+            raise PermissionError("批准或更改设置需要用户在面板确认")
         engine = WorkflowEngine(store)
         if action == "get_settings":
             snap = _build_snapshot(store)
@@ -798,7 +865,7 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
                 "content": [
                     {
                         "type": "text",
-                        "text": f"Host Autopilot 模式：{ap_str} | 额度为 0 策略：{cfg.get('quota_policy')} | 额度恢复监控：{q_txt}",
+                        "text": f"Host Autopilot 模式：{ap_str} | 审批策略：{cfg.get('approval_mode', 'complex')} | 额度为 0 策略：{cfg.get('quota_policy')} | 额度恢复监控：{q_txt}",
                     }
                 ],
                 "structuredContent": snap,
@@ -811,6 +878,8 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
                 patch["compact_sidebar"] = bool(args["compact_sidebar"])
             if args.get("quota_policy"):
                 patch["quota_policy"] = str(args["quota_policy"])
+            if args.get("approval_mode"):
+                patch["approval_mode"] = str(args["approval_mode"])
             updated_cfg = save_host_settings(patch)
             snap = _build_snapshot(store)
             ap_str = "已开启" if updated_cfg.get("autopilot_enabled", True) else "已关闭"
@@ -818,7 +887,7 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
                 "content": [
                     {
                         "type": "text",
-                        "text": f"已更新 Host 设置：Autopilot={ap_str}，额度为 0 默认策略={updated_cfg.get('quota_policy')}。",
+                        "text": f"已更新 Host 设置：Autopilot={ap_str}，审批策略={updated_cfg.get('approval_mode', 'complex')}，额度为 0 默认策略={updated_cfg.get('quota_policy')}。",
                     }
                 ],
                 "structuredContent": snap,
@@ -844,6 +913,19 @@ def handle_tool_call(name: str, args: dict[str, Any], store: RunStore, runner: A
         wait_sec = float(args.get("wait_sec", 2.0))
         if action == "approve":
             wf = engine.approve_and_execute_async(wf_id, wait_sec=wait_sec)
+            msg = format_workflow_summary_zh(wf)
+            if wf.status in ("planning", "running"):
+                msg += f"\n- **自动唤醒守望命令**：`python -m agentctl wait {wf.workflow_id}`"
+        elif action == "update_plan":
+            wf = engine.update_plan_steps(
+                wf_id,
+                steps=args.get("steps"),
+                step_updates=args.get("step_updates"),
+                plan_summary_zh=args.get("plan_summary_zh"),
+                approve_after_update=approve,
+                expected_revision=args.get("expected_revision"),
+                wait_sec=wait_sec,
+            )
             msg = format_workflow_summary_zh(wf)
             if wf.status in ("planning", "running"):
                 msg += f"\n- **自动唤醒守望命令**：`python -m agentctl wait {wf.workflow_id}`"
@@ -989,7 +1071,7 @@ def main() -> int:
                         },
                         "serverInfo": {
                             "name": "agent-host-orchestrator",
-                            "version": "1.5.0",
+                            "version": "1.6.0",
                         },
                     },
                 )

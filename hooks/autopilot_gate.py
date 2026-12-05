@@ -8,9 +8,9 @@ import sys
 
 REASON = (
     "当前 Agent Host Autopilot 硬门禁已开启（host_settings.json: autopilot_enabled=true），"
-    "禁止主 Agent 直接修改工作区文件或执行终端命令；必须通过 start_auto_workflow"
+    "禁止主 Agent 未经审批直接修改工作区文件或执行终端命令；必须先评估难易度与分工并通过 start_auto_workflow"
     "（或 control_auto_workflow / dispatch_agent_task）交由 Agent Host 执行。"
-    "仅允许修改自身 artifact 文档、Host 活跃 antigravity 交接授权目录内的轻量文件，"
+    "仅允许修改 Host 活跃 antigravity 交接授权目录内的文件（经用户审批授权的步骤同时放行工作流 cwd 内的安全验证命令），"
     "以及运行 python -m agentctl wait <id> 守望命令；不得自行关闭或修改门禁。"
     "若确实需要主 Agent 直接操作，请先在 Agent Host 侧边栏关闭右上角 Autopilot 开关。"
 )
@@ -24,16 +24,15 @@ READ_ONLY = {
 HOST_TOOLS = {
     "start_auto_workflow", "control_auto_workflow", "inspect_auto_workflow",
     "dispatch_agent_task", "inspect_agent_task", "resume_agent_task",
-    "check_agents_health", "delete_agent_task",
+    "check_agents_health", "delete_agent_task", "stop_agent_task", "open_agent_host",
 }
-# Only known single-target schemas can use the artifact exception. In particular,
-# raw apply_patch bodies and unknown batch/move tools must never inherit it.
-ARTIFACT_TOOLS = {
+# Only known single-target write schemas may use a workspace grant.
+WRITE_TOOLS = {
     "write_file", "write_to_file", "edit_file", "replace_file_content",
     "multi_replace_file_content", "create_file", "delete_file",
 }
 PATH_KEYS = {"path", "filepath", "filename", "targetfile", "targetpath",
-             "absolutepath", "absolutefilepath", "file"}
+             "absolutepath", "absolutefilepath", "directorypath", "absolutedirectorypath", "file"}
 
 
 def deny(detail=""):
@@ -56,7 +55,7 @@ def absolute_path(value, cwd=None):
     drive, tail = os.path.splitdrive(value)
     if drive and not os.path.isabs(value):
         raise ValueError("drive-relative path")
-    if not drive and tail.startswith(("\\", "/")):
+    if os.name == "nt" and not drive and tail.startswith(("\\", "/")):
         raise ValueError("root-relative path")
     if not os.path.isabs(value):
         if not cwd or not os.path.isabs(cwd):
@@ -102,22 +101,14 @@ def safe_write_paths(paths, base, root, protected=()):
             return False
         if within(path, root):
             return False
-        if os.path.basename(path).lower() in ("host_settings.json", "hooks.json", "runs_roots.json"):
+        if (os.path.basename(path).lower() in ("host_settings.json", "hooks.json", "workflow.json", "runs_roots.json")
+                or ".agent-runs" in path.lower().split(os.sep)):
             return False
         if any(within(path, folder) for folder in protected):
             return False
         if os.path.exists(path) and (not os.path.isfile(path) or os.stat(path).st_nlink > 1):
             return False
     return True
-
-
-def artifact_write(args, payload, root):
-    if not payload.get("artifactDirectoryPath"):
-        return False
-    base = absolute_path(payload["artifactDirectoryPath"])
-    if within(root, base):
-        return False
-    return safe_write_paths(write_targets(args, payload), base, root)
 
 
 def registered_runs_roots(root):
@@ -139,47 +130,96 @@ def registered_runs_roots(root):
     return list(dict.fromkeys(absolute_path(item) for item in roots))
 
 
+def active_antigravity_grants(root):
+    """Only Host-issued, active receipts in the protected plugin can confer authority."""
+    roots = registered_runs_roots(root)
+    grants = []
+    folder = os.path.join(root, ".handoff-grants")
+    if not os.path.isdir(folder) or absolute_path(folder) != folder:
+        return grants, roots
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            try:
+                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                    continue
+                with open(entry.path, encoding="utf-8") as stream:
+                    receipt = json.load(stream)
+                workflow_id = receipt["workflow_id"]
+                if not re.fullmatch(r"[a-zA-Z0-9_-]+", workflow_id):
+                    continue
+                runs = absolute_path(receipt["runs"])
+                if runs != os.path.normcase(receipt["runs"]) or runs not in roots:
+                    continue
+                path = os.path.join(runs, "_workflows", workflow_id, "workflow.json")
+                if absolute_path(path) != os.path.normcase(path) or os.stat(path).st_nlink != 1:
+                    continue
+                with open(path, encoding="utf-8-sig") as stream:
+                    state = json.load(stream)
+                handoff = state.get("external_handoff") or {}
+                if (state.get("status") != "awaiting_external_handoff"
+                        or state.get("workflow_id") != workflow_id
+                        or state.get("approved_by_user") is not True
+                        or state.get("approved_at") != receipt["approved_at"]
+                        or handoff.get("approved_by_user") is not True
+                        or handoff.get("agent") != "antigravity"
+                        or handoff.get("step_id") != receipt["step_id"]):
+                    continue
+                step = next((s for s in state["steps"] if s["id"] == receipt["step_id"]), {})
+                sandbox = receipt["sandbox"]
+                if (step.get("status") != "awaiting_handoff" or step.get("agent") != "antigravity"
+                        or sandbox not in ("read-only", "workspace-write", "danger-full-access")
+                        or not (sandbox == step.get("sandbox") == handoff.get("sandbox"))):
+                    continue
+                base = absolute_path(receipt["cwd"])
+                if base == os.path.normcase(receipt["cwd"]) == absolute_path(state["cwd"]) == absolute_path(handoff["cwd"]):
+                    grants.append({"cwd": base, "sandbox": sandbox})
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return grants, roots
+
+
 def handoff_write(args, payload, root):
     paths = write_targets(args, payload)
-    if not paths:
+    grants, roots = active_antigravity_grants(root)
+    cwd = absolute_path(payload.get("cwd"))
+    return any(grant["sandbox"] != "read-only" and within(cwd, grant["cwd"])
+               and safe_write_paths(paths, grant["cwd"], root, roots) for grant in grants)
+
+
+COMMAND_KEYS = {"commandline", "cwd", "waitmsbeforeasync", "isdaemon", "toolsummary",
+                "notificationtimeoutseconds", "safetoautorun"}
+
+
+def approved_handoff_command(args, payload, root):
+    """A preflight hook cannot confine interpreters, builds or repository test code."""
+    normalized = {k.lower(): v for k, v in args.items()}
+    if len(normalized) != len(args) or normalized.keys() - COMMAND_KEYS:
         return False
-    roots = registered_runs_roots(root)
-    for runs_root in roots:
-        workflows = os.path.join(runs_root, "_workflows")
-        if not os.path.isdir(workflows):
-            continue
-        with os.scandir(workflows) as entries:
-            for entry in entries:
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                try:
-                    state_path = absolute_path(os.path.join(entry.path, "workflow.json"))
-                    if not within(state_path, workflows):
-                        continue
-                    with open(state_path, encoding="utf-8-sig") as stream:
-                        state = json.load(stream)
-                    handoff = state.get("external_handoff") or {}
-                    if state.get("status") != "awaiting_external_handoff" or handoff.get("agent") != "antigravity":
-                        continue
-                    if state.get("workflow_id") != entry.name:
-                        continue
-                    step = next((s for s in state.get("steps", []) if s.get("id") == handoff.get("step_id")), {})
-                    if step.get("agent") != "antigravity" or step.get("status") != "awaiting_handoff":
-                        continue
-                    cat, diff = step.get("category"), step.get("difficulty")
-                    if not ((cat in ("web_search", "research", "text", "review") and diff in ("easy", "normal")) or
-                            (cat == "coding" and diff == "easy")):
-                        continue
-                    base = absolute_path(handoff.get("cwd"))
-                    if base != absolute_path(state.get("cwd")):
-                        continue
-                    # Never authorize editing the grant itself, any registered
-                    # run data, or the plugin (even if cwd is a broad ancestor).
-                    if safe_write_paths(paths, base, root, roots):
-                        return True
-                except (OSError, ValueError, TypeError, AttributeError):
-                    print("autopilot_gate: invalid workflow grant ignored", file=sys.stderr)
-    return False
+    cwd = absolute_path(normalized.get("cwd", payload.get("cwd")))
+    session = absolute_path(payload.get("cwd"))
+    command = normalized.get("commandline")
+    if not isinstance(command, str):
+        return False
+    # Pin a system executable. Unqualified commands can resolve to a workspace
+    # script in some shells. /d disables cmd AutoRun, and the grammar is closed.
+    shell = os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe")
+    prefix = shell + " /d /c "
+    if not command.startswith(prefix):
+        return False
+    probe = command[len(prefix):]
+    if probe == "cd":
+        target = cwd
+    else:
+        match = re.fullmatch(r"if exist ([A-Za-z0-9_][A-Za-z0-9_./-]*) echo present", probe)
+        if not match:
+            return False
+        target = absolute_path(match[1], cwd)
+    grants, roots = active_antigravity_grants(root)
+    if any(within(path, folder) for path in (target, cwd) for folder in [root, *roots]):
+        return False
+    return any(grant["sandbox"] != "read-only"
+               and all(within(path, grant["cwd"]) for path in (cwd, session, target))
+               for grant in grants)
 
 
 def command_tokens(command):
@@ -227,14 +267,14 @@ def watch_command(args, payload, root):
     # environment overrides that could redirect Python imports or its executable.
     # Antigravity 2.0 always attaches toolSummary and may add
     # NotificationTimeoutSeconds; both are metadata and never alter the command.
-    allowed_keys = {"commandline", "cwd", "waitmsbeforeasync", "isdaemon",
-                    "toolsummary", "notificationtimeoutseconds",
-                    "safeToAutoRun".lower()}
     normalized = {k.lower(): v for k, v in args.items()}
-    if len(normalized) != len(args) or set(normalized) - allowed_keys:
+    if len(normalized) != len(args) or normalized.keys() - COMMAND_KEYS:
         return False
     segments = command_tokens(normalized.get("commandline"))
     cwd = absolute_path(normalized.get("cwd", payload.get("cwd")))
+    # A failed directory change must never start Python in an untrusted cwd.
+    if cwd != root:
+        return False
     for tokens in segments[:-1]:
         verb = tokens[0].lower()
         rest = tokens[1:]
@@ -243,6 +283,8 @@ def watch_command(args, payload, root):
         elif verb == "cd" and rest and rest[0].lower() == "/d":
             rest = rest[1:]
         if verb not in ("set-location", "cd") or len(rest) != 1:
+            return False
+        if any(ch in rest[0] for ch in "[]") or not os.path.isabs(rest[0]):
             return False
         cwd = absolute_path(rest[0], str(cwd))
         if cwd != root:
@@ -279,23 +321,57 @@ def evaluate(payload):
         return deny("无法识别 Hook 事件，已安全拦截。")
     call = payload["toolCall"]
     name = call["name"].lower().removeprefix("cortex_step_type_")
-    if name == "call_mcp_tool" or name.startswith(("mcp_", "mcp__")):
-        return {"decision": "allow"}
     name = name.removeprefix("functions.")
-    if name in READ_ONLY or name in HOST_TOOLS:
-        return {"decision": "allow"}
     args = call.get("args", {})
     if isinstance(args, str):
         args = json.loads(args)
     if not isinstance(args, dict):
         return deny("工具参数格式无效。")
+    if name == "call_mcp_tool":
+        wrapper = {k.lower().replace("_", ""): v for k, v in args.items()}
+        if (len(wrapper) != len(args) or wrapper.get("servername") != "orchestrator"
+                or wrapper.keys() - {"servername", "toolname", "arguments", "argumentsjson", "toolsummary"}
+                or ("arguments" in wrapper and "argumentsjson" in wrapper)):
+            return deny()
+        name = wrapper.get("toolname")
+        args = wrapper.get("arguments", wrapper.get("argumentsjson", {}))
+        if isinstance(args, str):
+            args = json.loads(args)
+        if not isinstance(args, dict) or name not in HOST_TOOLS:
+            return deny()
+    elif name.startswith(("mcp__orchestrator__", "mcp_orchestrator_")):
+        name = name.removeprefix("mcp__orchestrator__").removeprefix("mcp_orchestrator_")
+        if name not in HOST_TOOLS:
+            return deny()
+    if name == "control_auto_workflow":
+        if args.get("action") not in ("update_plan", "get_settings", "complete_handoff", "retry",
+                                       "wait_quota", "switch_agent", "fallback_handoff", "stop",
+                                       "delete", "clear_quota", "set_routing") or args.get("approve_after_update", False) is not False:
+            return deny("请在用户面板确认审批或设置。")
+    if name == "start_auto_workflow" and args.get("approval_mode") not in (None, "always"):
+        return deny()
+    local_reads = {"read_file", "view_file", "view_file_outline", "view_code_item", "list_dir",
+                   "list_directory", "grep_search", "find_by_name"}
+    if name in local_reads:
+        grants, roots = active_antigravity_grants(root)
+        session = absolute_path(payload.get("cwd"))
+        scoped = [g["cwd"] for g in grants if within(session, g["cwd"])]
+        if scoped:
+            # Recursive discovery tools lack a no-follow guarantee. Only known
+            # single-target schemas can be confined by this preflight check.
+            if name in ("grep_search", "find_by_name", "view_code_item"):
+                return deny()
+            paths = write_targets(args, payload)
+            if (len(paths) != 1 or not any(within(paths[0], base) for base in scoped)
+                    or any(within(paths[0], folder) for folder in [root, *roots])):
+                return deny()
+    if name in READ_ONLY or name in HOST_TOOLS:
+        return {"decision": "allow"}
     if name == "invoke_subagent":
         return {"decision": "allow"} if args.get("TypeName") in ("browser", "image-generator", "research") else deny()
-    if name == "run_command" and watch_command(args, payload, root):
+    if name == "run_command" and (watch_command(args, payload, root) or approved_handoff_command(args, payload, root)):
         return {"decision": "allow"}
-    if name in ARTIFACT_TOOLS and artifact_write(args, payload, root):
-        return {"decision": "allow"}
-    if name in ARTIFACT_TOOLS - {"delete_file"} and handoff_write(args, payload, root):
+    if name in WRITE_TOOLS - {"delete_file"} and handoff_write(args, payload, root):
         return {"decision": "allow"}
     # Unknown tools fail closed, covering new write/execute aliases by default.
     return deny()

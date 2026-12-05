@@ -196,6 +196,37 @@
     margin-bottom: 10px;
   }
   .handoff-card h3 { margin: 0 0 8px; font-size: 14px; color: #6ee7b7; }
+  .approval-card {
+    border: 2px solid #a855f7;
+    background: rgba(168, 85, 247, 0.11);
+    border-radius: 8px;
+    padding: 11px 12px;
+    margin-bottom: 10px;
+  }
+  .approval-card h3 { margin: 0 0 6px; font-size: 13.5px; color: #e9d5ff; }
+  .approval-step-row {
+    background: rgba(0, 0, 0, 0.24);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 6px 8px;
+    margin-top: 6px;
+  }
+  .approval-step-row.skipped { opacity: 0.58; }
+  .approval-step-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 5px;
+  }
+  .approval-select {
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    border-radius: 6px;
+    padding: 3px 7px;
+    font-size: 11px;
+  }
   .handoff-textarea {
     width: 100%;
     min-height: 74px;
@@ -535,6 +566,11 @@
         <span class="toggle-track"><span class="toggle-thumb"></span></span>
         <span id="autopilot-toggle-label">🤖 启用 Host Autopilot 模式：开</span>
       </button>
+      <select class="approval-select" id="topbar-approval-mode" title="任务执行前审批策略">
+        <option value="complex">🛡️ 复杂先审批</option>
+        <option value="always">🛡️ 全部先审批</option>
+        <option value="never">⚡ 免审批直跑</option>
+      </select>
       <button class="btn autopilot" id="open-autopilot-btn" title="新建自动规划：Codex规划+深度研究+最难编程，常规编程灵活分给反重力Gemini/应用端Task/Kimi/Cursor，网页搜索与文本归Gemini">🚀 新建自动规划</button>
       <button class="btn gemini-desk" id="open-gemini-desk-btn" style="display:none" title="手动打开本机 Gemini 桌面版应用">✨ Gemini 应用</button>
       <button class="btn primary" id="open-dispatch-btn">+ 派发单任务</button>
@@ -667,7 +703,7 @@
     </div>
     <div class="form-row" style="display:flex;align-items:center;gap:8px">
       <input type="checkbox" id="ap-auto-exec" checked style="width:auto" />
-      <label for="ap-auto-exec" style="margin:0;color:var(--text-primary)">大纲生成后直接全自动执行（取消勾选则先生成大纲等你点批准）</label>
+      <label for="ap-auto-exec" style="margin:0;color:var(--text-primary)">按当前审批策略执行（取消勾选则本次必须先审批）</label>
     </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
       <button class="btn" id="cancel-ap-modal-btn">取消</button>
@@ -888,10 +924,12 @@
     selectedWorkflow: null,
     workflows: [],
     routing: { planner: "codex", deep_research: "codex", coding_hard: "codex", coding: "auto", web_search: "gemini", text: "gemini" },
-    hostSettings: { autopilot_enabled: true, quota_policy: "ask", probe_interval_sec: 300, compact_sidebar: true },
+    hostSettings: { autopilot_enabled: true, quota_policy: "ask", probe_interval_sec: 300, compact_sidebar: true, approval_mode: "complex" },
     quotaStates: {},
     liveQuotas: {},
     handoffDraft: "",
+    approvalDrafts: Object.create(null),
+    approvalRequests: new Set(),
     selectedBackupAgent: null,
     selectedFallbackAgent: null,
     geminiDesktopAvailable: false,
@@ -981,6 +1019,9 @@
   function renderTopbarControls() {
     renderLiveQuotaPills();
     const enabled = state.hostSettings?.autopilot_enabled !== false;
+    const approvalMode = state.hostSettings?.approval_mode || "complex";
+    const topApSel = document.getElementById("topbar-approval-mode");
+    if (topApSel && document.activeElement !== topApSel) topApSel.value = approvalMode;
     const toggleBtn = document.getElementById("autopilot-toggle-btn");
     const toggleLbl = document.getElementById("autopilot-toggle-label");
     if (toggleBtn && toggleLbl) {
@@ -1092,6 +1133,7 @@
   }
 
   window.addEventListener("message", (ev) => {
+    if (ev.source !== window.parent) return;
     const msg = ev.data;
     if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
 
@@ -1123,6 +1165,7 @@
     }
     if (Array.isArray(snap.workflows)) {
       state.workflows = snap.workflows;
+      pruneApprovalDrafts();
       if (snap.selectedWorkflow) {
         state.selectedWorkflow = snap.selectedWorkflow;
         state.selectedWorkflowId = snap.selectedWorkflow.workflow_id;
@@ -1326,7 +1369,7 @@
   function handoffTitle(eh) {
     const agent = String(eh?.agent || "gemini_app").toLowerCase();
     const cat = String(eh?.category || "coding").toLowerCase();
-    if (agent === "antigravity") return "✨ 反重力（受控轻量参与）后台交接";
+    if (agent === "antigravity") return "✨ 反重力工作流交接";
     if (cat === "web_search") return "✨ Gemini 应用端（联网搜索）后台交接";
     if (cat === "research") return "✨ Gemini 应用端（资料调研 / Deep Research）后台交接";
     if (cat === "review") return "✨ Gemini 应用端（代码审查）后台交接";
@@ -1381,6 +1424,97 @@
     `;
   }
 
+  const APPROVAL_AGENTS = [
+    ["codex", "codex（深度研究/复杂规划/核心代码）"],
+    ["gemini_app", "gemini_app（调研/Task远程编程验证）"],
+    ["gemini", "gemini（本地CLI调研/文本/编程）"],
+    ["antigravity", "antigravity（主Agent审批后参与）"],
+    ["kimi", "kimi（常规编程/中文强）"],
+    ["cursor", "cursor（常规编辑重构）"],
+  ];
+
+  function getApprovalDraft(wf) {
+    const revision = wf.plan_revision || 0;
+    const existing = state.approvalDrafts[wf.workflow_id];
+    if (existing?.revision === revision) return existing.steps;
+    const map = Object.create(null);
+    for (const s of wf.steps || []) {
+      map[s.id] = { agent: s.agent, sandbox: s.sandbox, skipped: s.status === "skipped" };
+    }
+    state.approvalDrafts[wf.workflow_id] = { revision, steps: map };
+    return map;
+  }
+
+  function pruneApprovalDrafts() {
+    const pending = new Map(state.workflows.filter(w => w.status === "awaiting_approval")
+      .map(w => [w.workflow_id, w.plan_revision || 0]));
+    for (const [id, draft] of Object.entries(state.approvalDrafts)) {
+      if (pending.get(id) !== draft.revision) delete state.approvalDrafts[id];
+    }
+  }
+
+  function editingCurrentApproval(el) {
+    const card = el.closest?.(".approval-card");
+    return card && state.approvalDrafts[card.dataset.wfId]?.revision === Number(card.dataset.revision);
+  }
+
+  function approvalCounts(draft) {
+    const steps = Object.values(draft);
+    const active = steps.filter(step => !step.skipped);
+    const labels = [["codex", "Codex"], ["gemini_app", "应用端交接"], ["antigravity", "主控参与"]];
+    const parts = ["共 " + active.length + "/" + steps.length + " 步待执行"];
+    for (const [agent, label] of labels) {
+      const count = active.filter(step => step.agent === agent).length;
+      if (count) parts.push(label + " " + count + " 步");
+    }
+    return parts.join(" · ");
+  }
+
+  function renderApprovalCard(wf) {
+    if (!wf || wf.status !== "awaiting_approval" || !(wf.steps || []).length) return "";
+    const draft = getApprovalDraft(wf);
+    const rows = (wf.steps || []).map((s, idx) => {
+      const d = draft[s.id];
+      const agents = APPROVAL_AGENTS.some(([agent]) => agent === d.agent)
+        ? APPROVAL_AGENTS : [...APPROVAL_AGENTS, [d.agent, d.agent]];
+      const opts = agents.map(([val, lbl]) =>
+        `<option value="${esc(val)}" ${d.agent === val ? "selected" : ""}>${esc(lbl)}</option>`
+      ).join("");
+      const sbOpts = [
+        ["read-only", "🔒 只读"],
+        ...(wf.default_sandbox === "read-only" ? [] : [["workspace-write", "✍️ 可写"]]),
+        ...(s.sandbox === "danger-full-access" ? [["danger-full-access", "完全访问"]] : []),
+      ].map(([val, lbl]) => `<option value="${val}" ${d.sandbox === val ? "selected" : ""}>${lbl}</option>`).join("");
+      return `<div class="approval-step-row ${d.skipped ? "skipped" : ""}" data-step-id="${esc(s.id)}">
+        <div style="display:flex;align-items:center;gap:6px">
+          <input type="checkbox" class="ap-step-enable" data-step-id="${esc(s.id)}" ${d.skipped ? "" : "checked"} style="width:auto;margin:0" title="取消勾选可跳过该步骤" />
+          <strong style="font-size:11.5px;flex:1">${idx + 1}. ${esc(s.title)}</strong>
+          <span class="pill" style="font-size:10px">${esc(categoryZh(s.category))}</span>
+        </div>
+        <div>${esc(s.prompt)}${s.acceptance ? " · 验收：" + esc(s.acceptance) : ""}</div>
+        <div class="approval-step-controls">
+          <select class="approval-select ap-step-agent" data-step-id="${esc(s.id)}" style="flex:1;min-width:140px">${opts}</select>
+          <select class="approval-select ap-step-sandbox" data-step-id="${esc(s.id)}">${sbOpts}</select>
+        </div>
+      </div>`;
+    }).join("");
+
+    return `<div class="approval-card" data-revision="${esc(wf.plan_revision || 0)}" data-wf-id="${esc(wf.workflow_id)}">
+      <h3>🛡️ 任务分工审批单（待你确认）</h3>
+      <div>工作目录：<code>${esc(wf.cwd)}</code></div>
+      <div style="font-size:11px;color:var(--text-secondary);line-height:1.45">
+        ${wf.complexity_reason_zh ? `<div><strong>审批触发：</strong>${esc(wf.complexity_reason_zh)}</div>` : ""}
+        <div class="ap-counts" style="margin-top:2px">${approvalCounts(draft)}</div>
+      </div>
+      ${rows}
+      <div class="quota-action-row">
+        <button class="btn primary" data-action="ap-approve-with-edits-btn">✅ 按此分工批准并执行</button>
+        <button class="btn" data-action="ap-save-edits-btn">💾 仅保存调整</button>
+        <button class="btn danger wf-act-btn" data-act="stop">⏹ 取消</button>
+      </div>
+    </div>`;
+  }
+
   function renderHandoffCard(wf) {
     if (!wf || !wf.external_handoff || wf.status !== "awaiting_external_handoff") return "";
     const eh = wf.external_handoff;
@@ -1397,7 +1531,9 @@
     const isSearch = cat === "web_search" || cat === "research";
     const isDoc = cat === "text";
     const hint = isAntigravity
-      ? "已按受控参与规则在后台静默就绪（未自动弹出窗口）。复制下方指令执行轻量原生工具联动或文档定稿；仅可在工作流目录内做必要的小范围写改，完成后把结果贴回此处即可自动续跑后续步骤。"
+      ? (wf.approved_by_user === true && eh.approved_by_user === true && eh.sandbox !== "read-only"
+        ? "本步已获写入授权。仅可在审批的工作目录内修改项目文件或执行受限检查，回传后立即收回权限。"
+        : "本步仅允许只读核查。完成后回传结果以继续工作流。")
       : isSearch
         ? "已按你的偏好在后台静默就绪（未自动弹出窗口）。复制下方指令到 Gemini 应用端完成联网检索 / Deep Research，核对来源与日期后把结论贴回此处即可自动续跑后续步骤。"
         : isDoc
@@ -1406,7 +1542,7 @@
             ? "已按你的偏好在后台静默就绪（未自动弹出窗口）。复制下方指令到 Gemini 应用端 Task 模式完成远程代码审查与验证后，把审查结论贴回此处即可自动续跑后续步骤。"
             : "已按你的偏好在后台静默就绪（未自动弹出窗口）。复制下方指令到 Gemini 应用端 Task 模式完成远程编程与验证后，把代码/结论贴回此处即可自动续跑后续步骤。";
     const placeholder = isAntigravity
-      ? "把反重力受控轻量步骤的执行结果与证据粘贴到这里..."
+      ? "把反重力交接步骤的执行结果与证据粘贴到这里..."
       : isSearch
         ? "把 Gemini 应用端联网检索结论、来源链接与日期粘贴到这里..."
         : isDoc
@@ -1499,6 +1635,7 @@
     view.innerHTML = `
       ${routingHtml}
       ${wfListHtml}
+      ${renderApprovalCard(wf)}
       ${renderQuotaCard(wf)}
       ${renderHandoffCard(wf)}
       <div class="card zh-card">
@@ -1512,7 +1649,6 @@
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             ${wf.planner_task_id ? `<button class="btn jump-task-btn" data-task-id="${esc(wf.planner_task_id)}">📋 看规划过程</button>` : ""}
-            ${wf.status === "awaiting_approval" ? `<button class="btn primary wf-act-btn" data-act="approve">✅ 批准并全自动执行</button>` : ""}
             ${wf.status === "failed" || wf.status === "cancelled" ? `<button class="btn primary wf-act-btn" data-act="retry">🔁 重试失败步骤</button>` : ""}
             ${wf.status === "planning" || wf.status === "running" || wf.status === "waiting_for_quota" ? `<button class="btn danger wf-act-btn" data-act="stop">⏹ 终止工作流</button>` : ""}
             <button class="btn wf-act-btn" data-act="delete">🗑️ 删除</button>
@@ -1629,11 +1765,74 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
         if (res?.structuredContent) updateFromSnapshot(res.structuredContent);
       });
     }
+    const apCard = view.querySelector(".approval-card");
+    if (apCard) {
+      for (const input of apCard.querySelectorAll("button, select, input")) {
+        input.disabled = state.approvalRequests.has(wf.workflow_id);
+      }
+      const draft = getApprovalDraft(wf);
+      apCard.addEventListener("change", () => {
+        apCard.querySelector(".ap-counts").textContent = approvalCounts(draft);
+      });
+      apCard.querySelectorAll(".ap-step-agent").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          const sid = sel.getAttribute("data-step-id");
+          if (draft[sid]) draft[sid].agent = sel.value;
+        });
+      });
+      apCard.querySelectorAll(".ap-step-sandbox").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          const sid = sel.getAttribute("data-step-id");
+          if (draft[sid]) draft[sid].sandbox = sel.value;
+        });
+      });
+      apCard.querySelectorAll(".ap-step-enable").forEach((chk) => {
+        chk.addEventListener("change", () => {
+          const sid = chk.getAttribute("data-step-id");
+          if (draft[sid]) draft[sid].skipped = !chk.checked;
+          const row = chk.closest(".approval-step-row");
+          if (row) row.classList.toggle("skipped", !chk.checked);
+        });
+      });
+      const collectUpdates = () => Object.entries(draft).map(([id, cfg]) => ({
+        id,
+        agent: cfg.agent,
+        sandbox: cfg.sandbox,
+        skipped: !!cfg.skipped,
+      }));
+      const submitPlan = async (approve) => {
+        const id = wf.workflow_id;
+        if (state.approvalRequests.has(id)) return;
+        state.approvalRequests.add(id);
+        for (const input of apCard.querySelectorAll("button, select, input")) input.disabled = true;
+        try {
+          const res = await sendRpc("tools/call", {
+            name: approve ? "panel_workflow_control" : "control_auto_workflow",
+            arguments: { action: "update_plan", workflow_id: id, step_updates: collectUpdates(),
+              approve_after_update: approve, expected_revision: wf.plan_revision || 0 },
+          });
+          if (!res?.structuredContent || res.isError) throw new Error(res?.content?.[0]?.text || "未收到审批结果");
+          delete state.approvalDrafts[id];
+          state.noticeError = false;
+          state.notice = approve ? "已批准并启动执行。" : "已保存分工调整。";
+          updateFromSnapshot(res.structuredContent);
+        } catch (err) {
+          state.noticeError = true;
+          state.notice = "分工提交失败：" + (err.message || String(err));
+        } finally {
+          state.approvalRequests.delete(id);
+          for (const input of apCard.querySelectorAll("button, select, input")) input.disabled = false;
+          renderAll();
+        }
+      };
+      apCard.querySelector('[data-action="ap-save-edits-btn"]').onclick = () => submitPlan(false);
+      apCard.querySelector('[data-action="ap-approve-with-edits-btn"]').onclick = () => submitPlan(true);
+    }
   }
 
   function renderActiveTab() {
     const ae = document.activeElement;
-    if (ae && ["quota-switch-select", "handoff-result-input", "handoff-fallback-select"].includes(ae.id)) {
+    if (ae && (["quota-switch-select", "handoff-result-input", "handoff-fallback-select"].includes(ae.id) || editingCurrentApproval(ae))) {
       return;
     }
     const view = document.getElementById("tab-view");
@@ -1759,7 +1958,7 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
     const nextEnabled = state.hostSettings?.autopilot_enabled === false;
     try {
       const res = await sendRpc("tools/call", {
-        name: "control_auto_workflow",
+        name: "panel_workflow_control",
         arguments: { action: "set_settings", autopilot_enabled: nextEnabled },
       });
       state.noticeError = false;
@@ -1771,6 +1970,24 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
     } catch (err) {
       state.noticeError = true;
       state.notice = "切换 Autopilot 模式失败：" + (err.message || String(err));
+      renderAll();
+    }
+  });
+  document.getElementById("topbar-approval-mode").addEventListener("change", async (e) => {
+    const mode = e.target.value;
+    try {
+      const res = await sendRpc("tools/call", {
+        name: "panel_workflow_control",
+        arguments: { action: "set_settings", approval_mode: mode },
+      });
+      const lbl = { complex: "复杂任务先审批", always: "全部任务先审批", never: "全自动免审批" }[mode] || mode;
+      state.noticeError = false;
+      state.notice = `已切换审批策略：${lbl}`;
+      if (res?.structuredContent) updateFromSnapshot(res.structuredContent);
+      else renderAll();
+    } catch (err) {
+      state.noticeError = true;
+      state.notice = "切换审批策略失败：" + (err.message || String(err));
       renderAll();
     }
   });
@@ -1823,7 +2040,7 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
   // Auto-poll every 1.5s while any task or workflow is active (including quota wait)
   setInterval(() => {
     const wfActive = (state.workflows || []).some((w) =>
-      ["pending", "planning", "running", "waiting_for_quota"].includes(w.status)
+      ["pending", "planning", "awaiting_approval", "running", "waiting_for_quota", "awaiting_external_handoff"].includes(w.status)
     );
     if (state.connected && (state.selectedTask?.status === "running" || wfActive)) {
       refreshTask(state.selectedTaskId);
@@ -1838,7 +2055,7 @@ ${wf.plan_summary_zh ? `\n<strong>大纲总览：</strong>${esc(wf.plan_summary_
     try {
       const initRes = await sendRpc("ui/initialize", {
         protocolVersion: "2025-03-26",
-        appInfo: { name: "Agent Host", version: "1.4.0" },
+        appInfo: { name: "Agent Host", version: "1.6.0" },
         appCapabilities: {},
       });
       state.connected = true;

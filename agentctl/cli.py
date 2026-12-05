@@ -390,16 +390,25 @@ def _cmd_autopilot(args: argparse.Namespace, store: RunStore) -> int:
     if args.planner_agent:
         routing_overrides["planner"] = args.planner_agent
 
+    planned_steps = None
+    if getattr(args, "plan_file", None):
+        planned_steps = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
+    elif getattr(args, "plan_json", None):
+        planned_steps = json.loads(args.plan_json)
+
     wf = engine.start_workflow_async(
         goal=goal,
         cwd=args.cwd,
         title=args.title,
-        auto_execute=not args.plan_only,
+        auto_execute=False if args.plan_only else None,
         default_sandbox=args.sandbox,
         max_parallel=args.max_parallel,
         max_retries=args.max_retries,
         routing_overrides=routing_overrides or None,
         quota_policy=getattr(args, "quota_policy", None),
+        approval_mode=getattr(args, "approval_mode", None),
+        planned_steps=planned_steps,
+        plan_summary_zh=getattr(args, "plan_summary", None),
         wait_sec=args.wait,
     )
     if args.json:
@@ -426,6 +435,18 @@ def _cmd_workflow(args: argparse.Namespace, store: RunStore) -> int:
         wf = engine.wf_store.load(wf_id)
     elif action == "approve":
         wf = engine.approve_and_execute_async(wf_id, wait_sec=args.wait)
+    elif action == "update-plan":
+        steps_val = json.loads(args.steps_json) if getattr(args, "steps_json", None) else None
+        updates_val = json.loads(args.updates_json) if getattr(args, "updates_json", None) else None
+        wf = engine.update_plan_steps(
+            wf_id,
+            steps=steps_val,
+            step_updates=updates_val,
+            plan_summary_zh=getattr(args, "summary", None),
+            approve_after_update=bool(getattr(args, "approve", False)),
+            expected_revision=args.expected_revision,
+            wait_sec=args.wait,
+        )
     elif action == "retry":
         wf = engine.retry_failed_async(wf_id, wait_sec=args.wait)
     elif action == "wait-quota":
@@ -469,13 +490,18 @@ def _cmd_settings(args: argparse.Namespace) -> int:
             patch["probe_interval_sec"] = args.probe_interval
         if getattr(args, "compact", None) is not None:
             patch["compact_sidebar"] = args.compact == "on"
+        if getattr(args, "approval_mode", None) is not None:
+            patch["approval_mode"] = args.approval_mode
         cfg = save_host_settings(patch)
     if args.json:
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
     else:
         ap = "开启" if cfg.get("autopilot_enabled", True) else "关闭"
         cp = "精简贴边" if cfg.get("compact_sidebar", True) else "完整视图"
-        print(f"Host Autopilot: {ap} | 右侧栏模式: {cp} | 额度为0策略: {cfg.get('quota_policy')} | 探测间隔: {cfg.get('probe_interval_sec')}s")
+        print(
+            f"Host Autopilot: {ap} | 审批策略: {cfg.get('approval_mode', 'complex')} | "
+            f"右侧栏模式: {cp} | 额度为0策略: {cfg.get('quota_policy')} | 探测间隔: {cfg.get('probe_interval_sec')}s"
+        )
     return 0
 
 
@@ -629,6 +655,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--coding-agent", help="Override regular coding agent (default: auto)")
     p_auto.add_argument("--research-agent", help="Override web_search/research/text agent; omit to follow role routing (default: web_search→gemini_app, research/text→gemini)")
     p_auto.add_argument("--quota-policy", choices=["ask", "wait", "switch"], help="Quota=0 handling policy")
+    p_auto.add_argument("--approval-mode", choices=["complex", "always", "never"], help="Approval strategy override")
+    p_auto.add_argument("--plan-json", help="Pre-planned steps JSON array")
+    p_auto.add_argument("--plan-file", help="Path to JSON file containing pre-planned steps array")
+    p_auto.add_argument("--plan-summary", help="Optional Chinese summary for pre-planned steps")
     p_auto.add_argument("--wait", type=float, default=2.0, help="Wait up to N seconds before returning")
     p_auto.add_argument("--json", action="store_true")
 
@@ -639,6 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
             "list",
             "status",
             "approve",
+            "update-plan",
             "retry",
             "wait-quota",
             "switch-agent",
@@ -652,6 +683,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf.add_argument("--agent", help="Target backup/local agent for switch-agent or fallback-handoff")
     p_wf.add_argument("--result", help="Returned result text for complete-handoff (use '-' for stdin)")
     p_wf.add_argument("--result-file", help="Read returned result text from a UTF-8 file")
+    p_wf.add_argument("--steps-json", help="Full replacement steps JSON array for update-plan")
+    p_wf.add_argument("--updates-json", help="Partial step_updates JSON array for update-plan")
+    p_wf.add_argument("--summary", help="Optional updated plan summary for update-plan")
+    p_wf.add_argument("--expected-revision", type=int, help="Reject stale plan edits")
+    p_wf.add_argument("--approve", action="store_true", help="Approve and execute immediately after update-plan")
     p_wf.add_argument("--limit", type=int, default=20)
     p_wf.add_argument("--wait", type=float, default=1.0)
     p_wf.add_argument("--json", action="store_true")
@@ -660,6 +696,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("settings_action", choices=["get", "set"])
     p_set.add_argument("--autopilot", choices=["on", "off"], help="Enable or disable Host Autopilot mode")
     p_set.add_argument("--compact", choices=["on", "off"], help="Enable or disable compact right-sidebar dock mode")
+    p_set.add_argument("--approval-mode", choices=["complex", "always", "never"], help="Default approval strategy")
     p_set.add_argument("--quota-policy", choices=["ask", "wait", "switch"], help="Default quota=0 policy")
     p_set.add_argument("--probe-interval", type=int, help="Fallback probe interval in seconds when reset time is unknown")
     p_set.add_argument("--json", action="store_true")

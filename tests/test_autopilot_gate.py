@@ -38,7 +38,7 @@ class GateTests(unittest.TestCase):
 
     def invoke(self, name="read_file", args=None, event="PreToolUse", root=None, raw=None):
         root = root or self.root
-        payload = {"hookEventName": event, "cwd": str(root),
+        payload = {"hookEventName": event, "cwd": str(getattr(self, "session", root)),
                    "artifactDirectoryPath": str(self.artifacts),
                    "toolCall": {"id": "test", "name": name, "args": args or {}}}
         env = dict(os.environ, PLUGIN_ROOT=str(root), PYTHONDONTWRITEBYTECODE="1",
@@ -74,9 +74,9 @@ class GateTests(unittest.TestCase):
 
     def test_read_only_planning_and_mcp(self):
         for name in ["read_file", "view_file", "list_dir", "grep_search", "find_by_name",
-                     "call_mcp_tool", "mcp__host__write_file", "ask_question", "update_steps",
+                     "mcp__orchestrator__inspect_auto_workflow", "ask_question", "update_steps",
                      "update_focus", "manage_task", "search_web", "start_auto_workflow",
-                     "control_auto_workflow", "dispatch_agent_task", "inspect_auto_workflow"]:
+                     "dispatch_agent_task", "inspect_auto_workflow"]:
             with self.subTest(name=name):
                 self.decision("allow", name)
 
@@ -123,7 +123,10 @@ class GateTests(unittest.TestCase):
         self.decision("deny", "run_command", {"CommandLine": base, "Env": {"PYTHONPATH": "evil"}})
         self.decision("deny", "run_command", {"CommandLine": base, "Cwd": str(self.artifacts)})
 
-    def test_artifact_paths(self):
+    def test_approved_workspace_paths(self):
+        self.work = self.artifacts
+        self.handoff_state(work=self.artifacts)
+        self.session = self.artifacts
         for key in ["TargetFile", "path", "file_path", "AbsolutePath", "FileName"]:
             self.decision("allow", "write_file", {key: str(self.artifacts / "说明.md"), "Content": "ok"})
         for path in [self.artifacts / "../evil.py", Path(str(self.artifacts) + "-other") / "x.md",
@@ -144,6 +147,8 @@ class GateTests(unittest.TestCase):
         self.decision("allow", "write_file", {"path": "../artifacts/relative.md"})
 
     def test_hardlink_and_junction_escape(self):
+        self.handoff_state(work=self.artifacts)
+        self.session = self.artifacts
         outside = self.root / "outside.md"
         outside.write_text("unchanged", encoding="utf-8")
         hardlink = self.artifacts / "hard.md"
@@ -159,9 +164,9 @@ class GateTests(unittest.TestCase):
             os.rmdir(junction)  # Remove just the temporary junction, never its target.
         self.assertEqual(outside.read_text(encoding="utf-8"), "unchanged")
 
-    def handoff_state(self, *, agent="antigravity", category="text", difficulty="normal"):
+    def handoff_state(self, *, work=None, agent="antigravity", category="text", difficulty="normal"):
         """Create an isolated workflow grant under the temp runs root."""
-        self.work = Path(self.temp.name) / "work"
+        self.work = work or Path(self.temp.name) / "work"
         self.work.mkdir(exist_ok=True)
         wfid = "wf-gate-test"
         wfdir = self.runs / "_workflows" / wfid
@@ -176,6 +181,15 @@ class GateTests(unittest.TestCase):
                 "category": category, "difficulty": difficulty,
             }],
         }
+        state["approved_by_user"] = True
+        state["approved_at"] = "test"
+        state["external_handoff"].update(approved_by_user=True, sandbox="workspace-write")
+        state["steps"][0]["sandbox"] = "workspace-write"
+        receipts = self.root / ".handoff-grants"
+        receipts.mkdir(exist_ok=True)
+        (receipts / "test.json").write_text(json.dumps(dict(
+            workflow_id=wfid, approved_at="test", runs=str(self.runs), cwd=str(self.work),
+            step_id="step_1", sandbox="workspace-write")), encoding="utf-8")
         self.state_path = wfdir / "workflow.json"
         self.state_path.write_text(json.dumps(state), encoding="utf-8")
         return state
@@ -185,6 +199,7 @@ class GateTests(unittest.TestCase):
 
     def test_antigravity_handoff_write_authorization(self):
         state = self.handoff_state()
+        self.session = self.work
         # Controlled lightweight writes inside the workflow cwd are allowed, even
         # when Antigravity attaches toolSummary to the tool call.
         self.decision("allow", "write_file", {
@@ -203,10 +218,12 @@ class GateTests(unittest.TestCase):
             "TargetFile": str(self.work / "host_settings.json"), "Content": "{}"})
         self.decision("deny", "write_file", {
             "TargetFile": str(self.state_path), "Content": "{}"})
+        state["approved_by_user"] = False
         state["steps"][0]["category"] = "testing"
         state["steps"][0]["difficulty"] = "hard"
         self.save_handoff_state(state)
         self.decision("deny", "write_file", {"TargetFile": str(self.work / "blocked.md"), "Content": "x"})
+        state["approved_by_user"] = True
         state["steps"][0]["category"] = "text"
         state["steps"][0]["difficulty"] = "normal"
         state["external_handoff"]["agent"] = "gemini_app"
@@ -229,7 +246,7 @@ class GateTests(unittest.TestCase):
             with self.subTest(type_name=type_name):
                 self.decision("allow", "invoke_subagent", {"TypeName": type_name, "Prompt": "受控轻量任务"})
         self.decision("allow", "run_command", {
-            "CommandLine": f"Set-Location '{self.root}'; python -m agentctl wait wf-gate-test --timeout 0",
+            "CommandLine": f"Set-Location '{self.root}'; python -m agentctl wait wf-gate-test --timeout 0", "cwd": str(self.root),
             "toolSummary": "守望 antigravity 交接工作流",
             "NotificationTimeoutSeconds": 30})
         # Once no active antigravity handoff remains, writes are denied again.
@@ -285,9 +302,13 @@ class GateTests(unittest.TestCase):
             importlib.import_module(module.removesuffix(".__init__"))
             count += 1
         print(f"Imported and syntax-checked {count} agentctl modules")
-        settings = json.loads((ROOT / "host_settings.json").read_text(encoding="utf-8"))
-        self.assertIs(settings["autopilot_enabled"], True)
-        self.assertEqual(settings["quota_policy"], "wait")
+        from agentctl.core.quota import DEFAULT_HOST_SETTINGS, load_host_settings
+        self.assertIs(DEFAULT_HOST_SETTINGS["autopilot_enabled"], True)
+        self.assertEqual(DEFAULT_HOST_SETTINGS["approval_mode"], "complex")
+        settings = load_host_settings()
+        self.assertIsInstance(settings["autopilot_enabled"], bool)
+        self.assertIn(settings["quota_policy"], ("ask", "wait", "switch"))
+        self.assertIn(settings["approval_mode"], ("complex", "always", "never"))
 
     def test_documentation_is_consistent(self):
         for relative in ["rules/AGENTS.md", "skills/agent-host/SKILL.md"]:

@@ -17,6 +17,7 @@ DEFAULT_HOST_SETTINGS: dict[str, Any] = {
     "quota_policy": "ask",  # "ask" | "wait" | "switch"
     "probe_interval_sec": 300,
     "compact_sidebar": True,
+    "approval_mode": "complex",  # "complex" | "always" | "never"
 }
 
 _QUOTA_ERROR_RE = re.compile(
@@ -67,6 +68,8 @@ def load_host_settings() -> dict[str, Any]:
                     settings["probe_interval_sec"] = int(data["probe_interval_sec"])
                 if isinstance(data.get("compact_sidebar"), bool):
                     settings["compact_sidebar"] = data["compact_sidebar"]
+                if data.get("approval_mode") in ("complex", "always", "never"):
+                    settings["approval_mode"] = data["approval_mode"]
         except Exception:
             pass
     return settings
@@ -82,6 +85,8 @@ def save_host_settings(patch: dict[str, Any]) -> dict[str, Any]:
         current["probe_interval_sec"] = int(patch["probe_interval_sec"])
     if "compact_sidebar" in patch and isinstance(patch["compact_sidebar"], bool):
         current["compact_sidebar"] = patch["compact_sidebar"]
+    if patch.get("approval_mode") in ("complex", "always", "never"):
+        current["approval_mode"] = patch["approval_mode"]
 
     path = host_settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)

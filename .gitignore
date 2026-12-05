@@ -1,5 +1,6 @@
 # Local agent runtime data and machine-specific configuration
 .agent-runs/
+.handoff-grants/
 runs_roots.json
 custom_agents.json
 routing.json

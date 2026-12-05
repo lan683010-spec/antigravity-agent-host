@@ -206,7 +206,7 @@ function listAllWorkflows(limit = 20) {
       if (!existsSync(wfPath)) continue;
       try {
         const wf = JSON.parse(readFileSync(wfPath, 'utf-8'));
-        if (wf && wf.workflow_id && !seenIds.has(wf.workflow_id)) {
+        if (wf && wf.workflow_id === ent.name && !seenIds.has(wf.workflow_id)) {
           seenIds.add(wf.workflow_id);
           workflows.push(wf);
         }
@@ -245,6 +245,7 @@ function readHostSettings() {
     quota_policy: 'ask',
     probe_interval_sec: 300,
     compact_sidebar: true,
+    approval_mode: 'complex',
   };
   const cfgPath = join(PLUGIN_ROOT, 'host_settings.json');
   if (existsSync(cfgPath)) {
@@ -260,6 +261,9 @@ function readHostSettings() {
           probe_interval_sec: Math.max(30, Number(data.probe_interval_sec || 300)),
           compact_sidebar:
             typeof data.compact_sidebar === 'boolean' ? data.compact_sidebar : true,
+          approval_mode: ['complex', 'always', 'never'].includes(data.approval_mode)
+            ? data.approval_mode
+            : 'complex',
         };
       }
     } catch {}
@@ -344,6 +348,9 @@ app.api('/api/settings', async (data) => {
   if (typeof data.compact_sidebar === 'boolean') {
     args.push('--compact', data.compact_sidebar ? 'on' : 'off');
   }
+  if (data.approval_mode && ['complex', 'always', 'never'].includes(String(data.approval_mode))) {
+    args.push('--approval-mode', String(data.approval_mode));
+  }
   if (data.quota_policy && ['ask', 'wait', 'switch'].includes(String(data.quota_policy))) {
     args.push('--quota-policy', String(data.quota_policy));
   }
@@ -395,6 +402,9 @@ app.api('/api/autopilot', async (data) => {
   if (data.codingAgent) args.push('--coding-agent', String(data.codingAgent));
   if (data.researchAgent) args.push('--research-agent', String(data.researchAgent));
   if (data.quotaPolicy) args.push('--quota-policy', String(data.quotaPolicy));
+  if (data.plannedSteps != null) args.push('--plan-json', JSON.stringify(data.plannedSteps));
+  if (data.planSummaryZh) args.push('--plan-summary', String(data.planSummaryZh));
+  if (data.approvalMode) args.push('--approval-mode', String(data.approvalMode));
   return await runAgentctl(args);
 }, 'POST');
 
@@ -402,6 +412,8 @@ app.api('/api/workflow-action', async (data) => {
   const rawAction = String(data.action || '').trim();
   const actionMap = {
     approve: 'approve',
+    update_plan: 'update-plan',
+    'update-plan': 'update-plan',
     retry: 'retry',
     stop: 'stop',
     delete: 'delete',
@@ -414,7 +426,7 @@ app.api('/api/workflow-action', async (data) => {
     fallback_handoff: 'fallback-handoff',
     'fallback-handoff': 'fallback-handoff',
   };
-  const action = actionMap[rawAction];
+  const action = Object.hasOwn(actionMap, rawAction) && actionMap[rawAction];
   const workflowId = String(data.workflowId || '').trim();
   if (!action || !workflowId) {
     throw new Error('无效的工作流操作或 workflowId');
@@ -425,6 +437,13 @@ app.api('/api/workflow-action', async (data) => {
   }
   if (action === 'complete-handoff') {
     args.push('--result', String(data.resultText || ''));
+  }
+  if (action === 'update-plan') {
+    if (data.expectedRevision != null) args.push('--expected-revision', String(data.expectedRevision));
+    if (Array.isArray(data.steps)) args.push('--steps-json', JSON.stringify(data.steps));
+    if (Array.isArray(data.stepUpdates)) args.push('--updates-json', JSON.stringify(data.stepUpdates));
+    if (data.planSummaryZh) args.push('--summary', String(data.planSummaryZh));
+    if (data.approveAfterUpdate === true) args.push('--approve');
   }
   if (existsSync(DEFAULT_WS_RUNS)) args.unshift('--runs-dir', DEFAULT_WS_RUNS);
   const result = await runAgentctl(args);

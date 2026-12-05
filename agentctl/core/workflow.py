@@ -14,6 +14,7 @@ Architecture:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -21,8 +22,11 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
+from graphlib import TopologicalSorter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -37,6 +41,7 @@ from agentctl.core.quota import (
     format_countdown_zh,
     is_quota_error,
     load_host_settings,
+    host_settings_path,
     parse_quota_reset_info,
     record_quota_exhausted,
     save_host_settings,
@@ -46,6 +51,7 @@ from agentctl.core.runner import AgentRunner, kill_process_tree, reply_summary_z
 from agentctl.core.store import RunStore, get_known_runs_roots, global_plugin_dir
 from agentctl.models import RunRequest, utc_now_iso
 
+USER_SKIPPED = "已在审批阶段勾选跳过"
 WORKFLOWS_DIR_NAME = "_workflows"
 
 DEFAULT_ROLE_ROUTING: dict[str, str] = {
@@ -296,6 +302,11 @@ class WorkflowState:
     quota_policy: str = "ask"  # "ask" | "wait" | "switch"
     quota_wait: dict[str, Any] | None = None
     external_handoff: dict[str, Any] | None = None
+    approval_mode: str = "complex"  # "complex" | "always" | "never"
+    approved_by_user: bool = False
+    plan_revision: int = 0
+    approved_at: str | None = None
+    complexity_reason_zh: str | None = None
     logs: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -305,6 +316,34 @@ class WorkflowState:
     def from_dict(cls, data: dict[str, Any]) -> "WorkflowState":
         valid = {k for k in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in data.items() if k in valid})
+
+
+def _write_workflow_file(path: Path, content: str) -> None:
+    """Publish one complete file without opening an existing destination or temp link."""
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(content)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _approval_receipt(wf: WorkflowState, step: dict, runs: Path) -> tuple[Path, dict]:
+    receipt = dict(workflow_id=wf.workflow_id, runs=str(runs), cwd=wf.cwd,
+                   approved_at=wf.approved_at, step_id=step["id"], sandbox=step["sandbox"])
+    key = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
+    return host_settings_path().parent / ".handoff-grants" / (key + ".pending"), receipt
+
+
+def _discard_receipts(wf: WorkflowState, runs: Path) -> None:
+    if wf.approved_by_user is True:
+        for step in wf.steps:
+            if step.get("agent") == "antigravity":
+                path, _ = _approval_receipt(wf, step, runs)
+                path.unlink(missing_ok=True)
+                path.with_suffix(".json").unlink(missing_ok=True)
 
 
 class WorkflowStore:
@@ -319,42 +358,66 @@ class WorkflowStore:
         base.mkdir(parents=True, exist_ok=True)
         return base
 
+    @staticmethod
+    def _workflow_path(root: Path, workflow_id: str) -> Path:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", workflow_id):
+            raise ValueError("无效的工作流 ID")
+        path = root / WORKFLOWS_DIR_NAME / workflow_id
+        if path.resolve() != path or (path / "workflow.json").resolve() != path / "workflow.json":
+            raise ValueError("工作流目录或状态文件不能通过链接重定向")
+        return path
+
     def resolve_workflow_dir(self, workflow_id: str, *, create: bool = True) -> Path:
-        local = self.run_store.root / WORKFLOWS_DIR_NAME / workflow_id
+        local = self._workflow_path(self.run_store.root, workflow_id)
         if (local / "workflow.json").is_file():
             return local
         for root in get_known_runs_roots(self.run_store.root):
-            candidate = root / WORKFLOWS_DIR_NAME / workflow_id
+            candidate = self._workflow_path(root, workflow_id)
             if (candidate / "workflow.json").is_file():
                 return candidate
         if create:
             local.mkdir(parents=True, exist_ok=True)
         return local
 
+    def approval_receipt(self, wf, step):
+        runs = self.resolve_workflow_dir(wf.workflow_id, create=False).parent.parent
+        return _approval_receipt(wf, step, runs)
+
+    @contextmanager
+    def approval_lock(self, workflow_id: str):
+        path = self.resolve_workflow_dir(workflow_id, create=False) / "approval.lock"
+        with path.open("a+b") as handle:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            yield  # Closing the handle releases the cross-process lock, including on exceptions.
+
     def save(self, wf: WorkflowState) -> None:
         with self._lock:
             wdir = self.resolve_workflow_dir(wf.workflow_id)
             wdir.mkdir(parents=True, exist_ok=True)
             path = wdir / "workflow.json"
-            tmp = path.with_suffix(".json.tmp")
             wf.updated_at = utc_now_iso()
-            tmp.write_text(
-                json.dumps(wf.to_dict(), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            os.replace(tmp, path)
+            _write_workflow_file(path, json.dumps(wf.to_dict(), ensure_ascii=False, indent=2))
 
     def load(self, workflow_id: str) -> WorkflowState:
         wdir = self.resolve_workflow_dir(workflow_id, create=False)
         path = wdir / "workflow.json"
         if not path.is_file():
             raise FileNotFoundError(f"Workflow '{workflow_id}' not found.")
-        return WorkflowState.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        wf = WorkflowState.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        if wf.workflow_id != workflow_id:
+            raise ValueError("工作流 ID 与状态目录不一致")
+        return wf
 
     def write_report(self, workflow_id: str, markdown: str) -> Path:
         wdir = self.resolve_workflow_dir(workflow_id)
         report_path = wdir / "report.md"
-        report_path.write_text(markdown, encoding="utf-8")
+        _write_workflow_file(report_path, markdown)
         return report_path
 
     def list_workflows(self, limit: int = 25) -> list[WorkflowState]:
@@ -371,7 +434,7 @@ class WorkflowStore:
                         wf = WorkflowState.from_dict(
                             json.loads(wf_file.read_text(encoding="utf-8"))
                         )
-                        if wf.workflow_id not in seen:
+                        if wf.workflow_id == entry.name and wf.workflow_id not in seen:
                             seen.add(wf.workflow_id)
                             out.append(wf)
                     except Exception:
@@ -382,9 +445,13 @@ class WorkflowStore:
     def delete_workflow(self, workflow_id: str) -> bool:
         deleted = False
         for root in get_known_runs_roots(self.run_store.root):
-            wdir = root / WORKFLOWS_DIR_NAME / workflow_id
-            if wdir.is_dir():
-                shutil.rmtree(wdir, ignore_errors=True)
+            wdir = self._workflow_path(root, workflow_id)
+            if (wdir / "workflow.json").is_file():
+                wf = WorkflowState.from_dict(json.loads((wdir / "workflow.json").read_text(encoding="utf-8")))
+                if wf.workflow_id != workflow_id:
+                    raise ValueError("工作流 ID 与状态目录不一致")
+                _discard_receipts(wf, root)
+                shutil.rmtree(wdir)
                 deleted = True
         return deleted
 
@@ -622,6 +689,158 @@ def _build_planner_prompt(goal: str, cwd: str, routing: dict[str, str], default_
     )
 
 
+def is_complex_workflow(steps: list[dict[str, Any]]) -> tuple[bool, str]:
+    """Judge whether a planned workflow is complex and should pause for user approval."""
+    active = [s for s in (steps or []) if isinstance(s, dict) and s.get("status") != "skipped"]
+    if not active:
+        return False, "无有效执行步骤"
+    reasons: list[str] = []
+    if any(s.get("sandbox") == "danger-full-access" for s in active):
+        reasons.append("包含完全访问权限步骤")
+    if len(active) >= 2:
+        reasons.append(f"多步骤协同（共 {len(active)} 步）")
+    agents = {str(s.get("agent") or "").strip().lower() for s in active if s.get("agent")}
+    if len(agents) >= 2:
+        reasons.append(f"多 Agent 协同（{' / '.join(sorted(agents))}）")
+    if any(str(s.get("difficulty") or "").lower() == "hard" for s in active):
+        reasons.append("包含高难度核心步骤")
+    if any(str(s.get("category") or "").lower() == "deep_research" for s in active):
+        reasons.append("包含深度研究步骤")
+    if any(
+        str(s.get("agent") or "").lower() == "codex"
+        and (
+            str(s.get("category") or "").lower() in ("coding", "deep_research")
+            or str(s.get("sandbox") or "") != "read-only"
+        )
+        for s in active
+    ):
+        reasons.append("涉及 Codex 核心编程/深度规划")
+    if any(
+        str(s.get("agent") or "").lower() == "antigravity"
+        and (
+            not _antigravity_eligible(
+                str(s.get("category") or "coding"),
+                str(s.get("difficulty") or "normal"),
+            )
+            or str(s.get("sandbox") or "") != "read-only"
+        )
+        for s in active
+    ):
+        reasons.append("涉及主 Agent（antigravity）写改或命令参与，需审批授权")
+    if reasons:
+        return True, "；".join(reasons)
+    return False, "单步轻量任务，可免审批直接执行"
+
+
+def should_require_approval(
+    approval_mode: str,
+    auto_execute: bool | None,
+    steps: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    """Determine if a workflow should pause at `awaiting_approval` before execution."""
+    if auto_execute is False:
+        return True, "已显式指定执行前先审批"
+    mode = approval_mode if approval_mode in ("complex", "always", "never") else "complex"
+    if mode == "always":
+        return True, "当前审批策略为「所有任务先审批」"
+    if mode == "never":
+        if any(s.get("status") != "skipped" and s.get("agent") == "antigravity"
+               and (s.get("sandbox") != "read-only" or not _antigravity_eligible(
+                   s.get("category", "coding"), s.get("difficulty", "normal"))) for s in steps):
+            return True, "主 Agent 的此步骤需要用户明确授权"
+        return False, "当前审批策略为「全自动免审批」"
+    # mode == "complex"
+    return is_complex_workflow(steps)
+
+
+def normalize_planned_steps(
+    raw_steps: list[dict[str, Any]],
+    routing: dict[str, str],
+    default_sandbox: str,
+    health_cache: dict[str, bool] | None = None,
+    *,
+    preserve_explicit_agent: bool = True,
+) -> list[dict[str, Any]]:
+    """Normalize structured steps (from Main Agent or Codex planner) into WorkflowStep dicts."""
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise ValueError("任务分工方案中至少需要包含 1 个有效步骤。")
+    hc = health_cache if health_cache is not None else {}
+    known_explicit = {
+        "codex", "gemini", "gemini_app", "antigravity", "kimi", "cursor", "mock",
+        *_custom_coding_agents(),
+    }
+    valid_ids: set[str] = set()
+    for idx, item in enumerate(raw_steps, 1):
+        if not isinstance(item, dict):
+            raise ValueError("每个步骤必须是对象")
+        sid = str(item.get("id", f"step_{idx}")).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", sid) or sid in valid_ids:
+            raise ValueError(f"无效或重复的步骤 ID：{sid}")
+        valid_ids.add(sid)
+
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_steps, 1):
+        sid = str(item.get("id", f"step_{idx}")).strip()
+        category = str(item.get("category") or "coding").strip().lower()
+        if category not in CATEGORY_ZH:
+            category = "coding"
+        difficulty = str(item.get("difficulty") or "normal").strip().lower()
+        if difficulty not in ("hard", "normal", "easy"):
+            difficulty = "normal"
+        suggested = str(item.get("agent") or "auto").strip().lower()
+        if preserve_explicit_agent and suggested != "auto" and suggested not in known_explicit:
+            raise ValueError(f"未知的 Agent：{suggested}")
+        explicit_note = str(item.get("routing_note") or "").strip() or None
+        if preserve_explicit_agent and suggested in known_explicit and suggested != "auto":
+            assigned_agent = suggested
+            if explicit_note:
+                routing_note = explicit_note
+            elif suggested == "antigravity":
+                routing_note = "由主 Agent（antigravity）直接参与执行（复杂/写改步骤须经用户审批后放行）"
+            elif suggested == "codex":
+                routing_note = "分配给 Codex（深度研究 / 复杂规划 / 核心复杂代码）"
+            elif suggested == "gemini_app":
+                routing_note = "分配给 Gemini 应用端（资料调研 / Task 远程电脑编程与验证，后台静默交接）"
+            else:
+                routing_note = f"按主控分工方案分配给 {suggested}"
+        else:
+            assigned_agent, resolved_note = _resolve_step_agent(
+                category, difficulty, suggested, routing, hc
+            )
+            routing_note = explicit_note or resolved_note
+
+        deps = item.get("depends_on", [])
+        if not isinstance(deps, list) or any(not isinstance(d, str) or d not in valid_ids for d in deps):
+            raise ValueError(f"步骤 {sid} 有无效依赖")
+        sandbox = item.get("sandbox", default_sandbox)
+        if sandbox not in ("read-only", "workspace-write", "danger-full-access"):
+            raise ValueError(f"步骤 {sid} 沙箱无效")
+        if default_sandbox == "read-only":
+            sandbox = "read-only"
+        if "skipped" in item and not isinstance(item["skipped"], bool):
+            raise ValueError(f"步骤 {sid} 的 skipped 必须是布尔值")
+        status = "skipped" if item.get("skipped") is True or item.get("status") == "skipped" else "pending"
+        step = WorkflowStep(
+            id=sid,
+            title=str(item.get("title") or f"步骤 {idx}").strip(),
+            category=category,
+            difficulty=difficulty,
+            agent=assigned_agent,
+            sandbox=sandbox,
+            prompt=str(item.get("prompt") or "").strip(),
+            acceptance=str(item.get("acceptance") or "").strip(),
+            depends_on=deps,
+            status=status,
+            error=USER_SKIPPED if status == "skipped" else None,
+            routing_note=routing_note,
+        )
+        normalized.append(step.to_dict())
+    tuple(TopologicalSorter({s["id"]: s["depends_on"] for s in normalized}).static_order())
+    if not any(s["status"] == "pending" for s in normalized):
+        raise ValueError("至少保留一个待执行步骤")
+    return normalized
+
+
 def format_workflow_summary_zh(wf: WorkflowState) -> str:
     status_label = WORKFLOW_STATUS_ZH.get(wf.status, wf.status)
     if wf.status == "awaiting_external_handoff" and wf.external_handoff:
@@ -669,7 +888,26 @@ def format_workflow_summary_zh(wf: WorkflowState) -> str:
         )
 
     if wf.plan_summary_zh:
-        lines.append(f"\n#### 📋 Codex 任务大纲总览\n{wf.plan_summary_zh}")
+        planner_title = "主 Agent 分工总览" if wf.planner_agent == "antigravity" else f"{wf.planner_agent} 任务大纲总览"
+        lines.append(f"\n#### 📋 {planner_title}\n{wf.plan_summary_zh}")
+
+    if wf.status == "awaiting_approval":
+        active_steps = [s for s in wf.steps if s.get("status") != "skipped"]
+        codex_steps = [s.get("id") for s in active_steps if s.get("agent") == "codex"]
+        gapp_steps = [s.get("id") for s in active_steps if s.get("agent") == "gemini_app"]
+        agy_steps = [s.get("id") for s in active_steps if s.get("agent") == "antigravity"]
+        lines.append("\n#### 🛡️ 任务分工审批单（待你确认）")
+        if wf.complexity_reason_zh:
+            lines.append(f"- **触发审批原因**：{wf.complexity_reason_zh}")
+        if codex_steps:
+            lines.append(f"- **预计消耗 Codex 额度步骤**：{', '.join(f'`{x}`' for x in codex_steps)}")
+        if gapp_steps:
+            lines.append(f"- **Gemini 应用端后台交接步骤**：{', '.join(f'`{x}`' for x in gapp_steps)}（后台静默就绪，不弹窗）")
+        if agy_steps:
+            lines.append(f"- **主 Agent（antigravity）参与步骤**：{', '.join(f'`{x}`' for x in agy_steps)}（批准后仅在该步期间按需放行，完成后自动恢复锁定）")
+        lines.append(
+            "- **操作方式**：在用户面板点击批准启动；或说明修改意见（如把某步换 Agent / 跳过 / 补充要求）；也可在右侧精简栏下拉调整分工后点 **「✅ 批准并执行」**。"
+        )
 
     if wf.steps:
         lines.append("\n#### 🧩 子任务分配与执行进展")
@@ -727,13 +965,18 @@ class WorkflowEngine:
         goal: str,
         cwd: str,
         title: str | None = None,
-        auto_execute: bool = True,
+        auto_execute: bool | None = True,
         default_sandbox: str = "workspace-write",
         max_parallel: int = 2,
         max_retries: int = 1,
         routing_overrides: dict[str, str] | None = None,
         quota_policy: str | None = None,
+        approval_mode: str | None = None,
+        planned_steps: list[dict[str, Any]] | None = None,
+        plan_summary_zh: str | None = None,
     ) -> WorkflowState:
+        if default_sandbox not in ("read-only", "workspace-write", "danger-full-access"):
+            raise ValueError("无效的默认沙箱")
         cwd_path = Path(cwd).expanduser().resolve()
         if not cwd_path.is_dir():
             raise FileNotFoundError(f"Working directory does not exist: {cwd_path}")
@@ -741,6 +984,11 @@ class WorkflowEngine:
         routing = load_role_routing(routing_overrides)
         host_cfg = load_host_settings()
         eff_policy = quota_policy if quota_policy in ("ask", "wait", "switch") else str(host_cfg.get("quota_policy") or "ask")
+        eff_approval = (
+            approval_mode
+            if approval_mode in ("complex", "always", "never")
+            else str(host_cfg.get("approval_mode") or "complex")
+        )
         now = utc_now_iso()
         wf = WorkflowState(
             workflow_id=generate_workflow_id(),
@@ -750,14 +998,45 @@ class WorkflowEngine:
             created_at=now,
             updated_at=now,
             title=(title or goal.strip().splitlines()[0][:50]),
-            auto_execute=auto_execute,
+            auto_execute=True if auto_execute is None else bool(auto_execute),
             max_parallel=max(1, min(int(max_parallel), 4)),
             max_retries=max(0, min(int(max_retries), 3)),
             default_sandbox=default_sandbox,
-            planner_agent=routing.get("planner", "codex"),
+            planner_agent="antigravity" if planned_steps is not None else routing.get("planner", "codex"),
+            plan_summary_zh=(plan_summary_zh.strip() if isinstance(plan_summary_zh, str) and plan_summary_zh.strip() else None),
             routing=routing,
             quota_policy=eff_policy,
+            approval_mode=eff_approval,
         )
+        if planned_steps is not None:
+            wf.steps = normalize_planned_steps(
+                planned_steps,
+                routing,
+                default_sandbox,
+                preserve_explicit_agent=True,
+            )
+            if not wf.plan_summary_zh:
+                wf.plan_summary_zh = f"主 Agent 已完成任务评估与分工，共 {len(wf.steps)} 步。"
+            need_approval, reason = should_require_approval(eff_approval, auto_execute, wf.steps)
+            wf.complexity_reason_zh = reason
+            if need_approval:
+                wf.auto_execute = False
+                wf.status = "awaiting_approval"
+                wf.logs.append({
+                    "timestamp": utc_now_iso(),
+                    "message": f"🛡️ 已生成任务分工审批单（{reason}），正在等待你审批或调整分工。",
+                })
+            else:
+                wf.auto_execute = True
+                wf.logs.append({
+                    "timestamp": utc_now_iso(),
+                    "message": f"⚡ 根据审批策略（{reason}），直接进入执行阶段。",
+                })
+            wf.final_summary_zh = format_workflow_summary_zh(wf)
+            self.wf_store.save(wf)
+            self.wf_store.write_report(wf.workflow_id, wf.final_summary_zh)
+            return wf
+
         self.wf_store.save(wf)
         return wf
 
@@ -767,12 +1046,15 @@ class WorkflowEngine:
         goal: str,
         cwd: str,
         title: str | None = None,
-        auto_execute: bool = True,
+        auto_execute: bool | None = None,
         default_sandbox: str = "workspace-write",
         max_parallel: int = 2,
         max_retries: int = 1,
         routing_overrides: dict[str, str] | None = None,
         quota_policy: str | None = None,
+        approval_mode: str | None = None,
+        planned_steps: list[dict[str, Any]] | None = None,
+        plan_summary_zh: str | None = None,
         wait_sec: float = 0.0,
     ) -> WorkflowState:
         wf = self.create_workflow(
@@ -785,35 +1067,204 @@ class WorkflowEngine:
             max_retries=max_retries,
             routing_overrides=routing_overrides,
             quota_policy=quota_policy,
+            approval_mode=approval_mode,
+            planned_steps=planned_steps,
+            plan_summary_zh=plan_summary_zh,
         )
-        self._spawn_worker(wf.workflow_id, mode="full")
+        if wf.status == "awaiting_approval":
+            return wf
+        worker_mode = "execute" if wf.steps else "full"
+        self._spawn_worker(wf.workflow_id, mode=worker_mode)
         if wait_sec > 0:
             return self.wait_for_workflow(wf.workflow_id, wait_sec=wait_sec)
         return self.wf_store.load(wf.workflow_id)
 
+    def update_plan_steps(
+        self,
+        workflow_id: str,
+        *,
+        steps: list[dict[str, Any]] | None = None,
+        step_updates: list[dict[str, Any]] | None = None,
+        plan_summary_zh: str | None = None,
+        approve_after_update: bool = False,
+        expected_revision: int | None = None,
+        wait_sec: float = 0.0,
+    ) -> WorkflowState:
+        with self.wf_store.approval_lock(workflow_id):
+            wf = self.wf_store.load(workflow_id)
+            if wf.status != "awaiting_approval":
+                raise RuntimeError("仅可修改待审批的分工方案")
+            if expected_revision is not None and expected_revision != wf.plan_revision:
+                raise ValueError("分工已更新，请重新核对最新审批单")
+            self._edit_plan(wf, steps, step_updates, plan_summary_zh)
+            wf.plan_revision += 1
+            if approve_after_update:
+                self._approve_plan(wf)
+            else:
+                wf.final_summary_zh = format_workflow_summary_zh(wf)
+                self.wf_store.save(wf)
+                self.wf_store.write_report(workflow_id, wf.final_summary_zh)
+        if approve_after_update and wait_sec > 0:
+            return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
+        return wf
+
+    def _edit_plan(self, wf: WorkflowState, steps: list[dict] | None,
+                   step_updates: list[dict] | None, plan_summary_zh: str | None) -> None:
+        if steps is not None and step_updates is not None:
+            raise ValueError("不能同时提交完整方案与局部调整")
+        if steps is not None:
+            wf.steps = normalize_planned_steps(
+                steps,
+                wf.routing,
+                wf.default_sandbox,
+                preserve_explicit_agent=True,
+            )
+        elif step_updates:
+            known_agents = {
+                "codex", "gemini", "gemini_app", "antigravity", "kimi", "cursor", "mock",
+                *_custom_coding_agents(),
+            }
+            by_id = {str(s.get("id")): s for s in wf.steps}
+            if not isinstance(step_updates, list):
+                raise ValueError("step_updates 必须是数组")
+            patched_ids = set()
+            for patch in step_updates:
+                if not isinstance(patch, dict):
+                    raise ValueError("步骤调整必须是对象")
+                sid = str(patch.get("id") or "").strip()
+                target = by_id.get(sid)
+                if not target:
+                    raise ValueError(f"未知步骤：{sid}")
+                if sid in patched_ids:
+                    raise ValueError(f"重复修改步骤：{sid}")
+                patched_ids.add(sid)
+                allowed_keys = {"id", "agent", "sandbox", "difficulty", "category", "title",
+                                "prompt", "acceptance", "skipped", "routing_note"}
+                if patch.keys() - allowed_keys or not patch.keys() - {"id"}:
+                    raise ValueError(f"步骤 {sid} 存在无效修改字段")
+                for key in patch.keys() - {"skipped"}:
+                    if not isinstance(patch[key], str):
+                        raise ValueError(f"{key} 必须是字符串")
+                if "skipped" in patch and not isinstance(patch["skipped"], bool):
+                    raise ValueError("skipped 必须是布尔值")
+                if ("difficulty" in patch and patch["difficulty"] not in ("hard", "normal", "easy")
+                        or "category" in patch and patch["category"] not in CATEGORY_ZH):
+                    raise ValueError("无效的难度或类别")
+                if "agent" in patch and isinstance(patch["agent"], str) and patch["agent"].strip():
+                    ag = patch["agent"].strip().lower()
+                    if ag not in known_agents:
+                        raise ValueError(f"未知的 Agent：{ag}")
+                    old_ag = target.get("agent")
+                    target["agent"] = ag
+                    if ag != old_ag:
+                        target["routing_note"] = f"✏️ 审批修订：由 {old_ag} 调整为 {ag}"
+                if "sandbox" in patch:
+                    if patch["sandbox"] not in ("read-only", "workspace-write", "danger-full-access"):
+                        raise ValueError("无效的沙箱权限")
+                    if wf.default_sandbox == "read-only" and patch["sandbox"] != "read-only":
+                        raise ValueError("只读工作流不能提升步骤权限")
+                    target["sandbox"] = patch["sandbox"]
+                if "difficulty" in patch and patch["difficulty"] in ("hard", "normal", "easy"):
+                    target["difficulty"] = patch["difficulty"]
+                if "category" in patch and patch["category"] in CATEGORY_ZH:
+                    target["category"] = patch["category"]
+                if "title" in patch and isinstance(patch["title"], str) and patch["title"].strip():
+                    target["title"] = patch["title"].strip()
+                if "prompt" in patch and isinstance(patch["prompt"], str) and patch["prompt"].strip():
+                    target["prompt"] = patch["prompt"].strip()
+                if "acceptance" in patch and isinstance(patch["acceptance"], str):
+                    target["acceptance"] = patch["acceptance"].strip()
+                if "skipped" in patch and isinstance(patch["skipped"], bool):
+                    target["status"] = "skipped" if patch["skipped"] else "pending"
+                    target["error"] = USER_SKIPPED if patch["skipped"] else None
+                if "routing_note" in patch and isinstance(patch["routing_note"], str):
+                    target["routing_note"] = patch["routing_note"].strip() or None
+        elif plan_summary_zh is None:
+            raise ValueError("请提供 steps、step_updates 或 plan_summary_zh。")
+
+        if isinstance(plan_summary_zh, str) and plan_summary_zh.strip():
+            wf.plan_summary_zh = plan_summary_zh.strip()
+
+        _, reason = is_complex_workflow(wf.steps)
+        wf.complexity_reason_zh = reason
+        wf.approved_by_user = False
+        wf.approved_at = None
+        wf.status = "awaiting_approval"
+        wf.auto_execute = False
+        wf.error = None
+        wf.logs.append({"timestamp": utc_now_iso(), "message": "✏️ 已按审批意见更新任务分工方案。"})
+
     def approve_and_execute_async(self, workflow_id: str, *, wait_sec: float = 0.0) -> WorkflowState:
-        wf = self.wf_store.load(workflow_id)
+        with self.wf_store.approval_lock(workflow_id):
+            wf = self.wf_store.load(workflow_id)
+            self._approve_plan(wf)
+        if wait_sec > 0:
+            return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
+        return wf
+
+    def _approve_plan(self, wf: WorkflowState) -> None:
+        if wf.status != "awaiting_approval":
+            raise RuntimeError("仅可批准待审批的工作流")
         if not wf.steps:
             raise RuntimeError("工作流尚未生成任何步骤，无法启动执行。")
+        active_steps = [s for s in wf.steps if s.get("status") != "skipped"]
+        if not active_steps:
+            raise RuntimeError("所有步骤都已被跳过，请至少保留一个待执行步骤后再批准。")
+        wf.approved_by_user = True
+        wf.approved_at = utc_now_iso()
         wf.auto_execute = True
         wf.status = "running"
         wf.error = None
-        self.wf_store.save(wf)
-        self._spawn_worker(workflow_id, mode="execute")
-        if wait_sec > 0:
-            return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
-        return self.wf_store.load(workflow_id)
+        issued = []
+        try:
+            for step in active_steps:
+                if step["agent"] == "antigravity":
+                    path, receipt = self.wf_store.approval_receipt(wf, step)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    _write_workflow_file(path, json.dumps(receipt))
+                    issued.append(path)
+            wf.logs.append({"timestamp": wf.approved_at, "message": "✅ 用户已批准任务分工方案。"})
+            wf.final_summary_zh = format_workflow_summary_zh(wf)
+            self.wf_store.save(wf)
+            self.wf_store.write_report(wf.workflow_id, wf.final_summary_zh)
+            self._spawn_worker(wf.workflow_id, mode="execute")
+        except OSError:
+            for path in issued:
+                path.unlink(missing_ok=True)
+            wf.status = "awaiting_approval"
+            wf.approved_by_user = wf.auto_execute = False
+            wf.approved_at = None
+            wf.final_summary_zh = format_workflow_summary_zh(wf)
+            self.wf_store.save(wf)
+            self.wf_store.write_report(wf.workflow_id, wf.final_summary_zh)
+            raise
+
+    def _revoke_handoff(self, wf):
+        handoff = wf.external_handoff
+        if handoff and handoff.get("agent") == "antigravity" and handoff.get("sandbox"):
+            path, _ = self.wf_store.approval_receipt(wf, {"id": handoff["step_id"], "sandbox": handoff["sandbox"]})
+            path.with_suffix(".json").unlink(missing_ok=True)
 
     def retry_failed_async(self, workflow_id: str, *, wait_sec: float = 0.0) -> WorkflowState:
         wf = self.wf_store.load(workflow_id)
+        if wf.status not in ("failed", "cancelled"):
+            raise RuntimeError("仅可重试失败或已取消的工作流")
         reset_any = False
         for s in wf.steps:
+            if s.get("error") == USER_SKIPPED:
+                continue
             if s.get("status") in ("failed", "cancelled", "skipped", "running", "quota_paused", "awaiting_handoff"):
                 s["status"] = "pending"
                 s["error"] = None
                 reset_any = True
         wf.quota_wait = None
         wf.external_handoff = None
+        if not wf.auto_execute and not wf.approved_by_user and wf.steps:
+            wf.status = "awaiting_approval"
+            wf.plan_revision += 1
+            wf.final_summary_zh = format_workflow_summary_zh(wf)
+            self.wf_store.save(wf)
+            return wf
         if not reset_any and wf.status in (
             "failed",
             "cancelled",
@@ -842,31 +1293,33 @@ class WorkflowEngine:
         wait_sec: float = 0.0,
     ) -> WorkflowState:
         """Accept a Gemini/Antigravity handoff result and resume remaining steps."""
-        wf = self.wf_store.load(workflow_id)
-        if wf.status != "awaiting_external_handoff" or not wf.external_handoff:
-            raise RuntimeError("当前工作流未处于外部交接等待状态。")
-        eh = wf.external_handoff
-        step_id = eh.get("step_id")
-        clean_res = (result_text or "").strip()
-        if not clean_res:
-            raise ValueError("请提供实际交接结果，不能用空回传标记完成。")
-        for s in wf.steps:
-            if s.get("id") == step_id and s.get("status") == "awaiting_handoff":
-                s["status"] = "completed"
-                s["finished_at"] = utc_now_iso()
-                s["final_response"] = clean_res
-                s["summary_zh"] = reply_summary_zh(clean_res) if len(clean_res) > 300 else clean_res
-                s["error"] = None
-                break
-        else:
-            raise RuntimeError("交接步骤与当前工作流状态不一致。")
-        wf.external_handoff = None
-        wf.error = None
-        wf.status = "running"
-        self._log(wf, f"✅ 已收到 {eh.get('agent')} 步骤 [{step_id}] 回传结果，Host 自动续跑后续步骤。")
-        wf.final_summary_zh = format_workflow_summary_zh(wf)
-        self.wf_store.save(wf)
-        self._spawn_worker(workflow_id, mode="execute")
+        with self.wf_store.approval_lock(workflow_id):
+            wf = self.wf_store.load(workflow_id)
+            if wf.status != "awaiting_external_handoff" or not wf.external_handoff:
+                raise RuntimeError("当前工作流未处于外部交接等待状态。")
+            eh = wf.external_handoff
+            step_id = eh.get("step_id")
+            clean_res = (result_text or "").strip()
+            if not clean_res:
+                raise ValueError("请提供实际交接结果，不能用空回传标记完成。")
+            for s in wf.steps:
+                if s.get("id") == step_id and s.get("status") == "awaiting_handoff":
+                    s["status"] = "completed"
+                    s["finished_at"] = utc_now_iso()
+                    s["final_response"] = clean_res
+                    s["summary_zh"] = reply_summary_zh(clean_res) if len(clean_res) > 300 else clean_res
+                    s["error"] = None
+                    break
+            else:
+                raise RuntimeError("交接步骤与当前工作流状态不一致。")
+            self._revoke_handoff(wf)
+            wf.external_handoff = None
+            wf.error = None
+            wf.status = "running"
+            self._log(wf, f"✅ 已收到 {eh.get('agent')} 步骤 [{step_id}] 回传结果，Host 自动续跑后续步骤。")
+            wf.final_summary_zh = format_workflow_summary_zh(wf)
+            self.wf_store.save(wf)
+            self._spawn_worker(workflow_id, mode="execute")
         if wait_sec > 0:
             return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
         return self.wf_store.load(workflow_id)
@@ -879,32 +1332,34 @@ class WorkflowEngine:
         wait_sec: float = 0.0,
     ) -> WorkflowState:
         """Reassign a pending handoff to an eligible local or Antigravity participant."""
-        wf = self.wf_store.load(workflow_id)
-        if wf.status != "awaiting_external_handoff" or not wf.external_handoff:
-            raise RuntimeError("当前工作流未处于外部交接等待状态。")
-        eh = wf.external_handoff
-        step_id = eh.get("step_id")
-        fallbacks = list(eh.get("available_local_fallbacks") or [])
-        chosen = (target_agent or (fallbacks[0] if fallbacks else "gemini")).strip().lower()
-        if chosen in ("gemini_app", eh.get("agent")):
-            raise ValueError("请选择不同的备用 Agent。")
-        for s in wf.steps:
-            if s.get("id") == step_id and s.get("status") == "awaiting_handoff":
-                if chosen == "antigravity" and not _antigravity_eligible(s["category"], s.get("difficulty", "normal")):
-                    raise ValueError("反重力不能承接重型编码、构建、仿真或测试步骤。")
-                s["agent"] = chosen
-                s["status"] = "pending"
-                s["error"] = None
-                s["routing_note"] = f"🔀 已从 {eh.get('agent')} 交接切换至备用 Agent（{chosen}）执行"
-                break
-        else:
-            raise RuntimeError("交接步骤与当前工作流状态不一致。")
-        wf.external_handoff = None
-        wf.error = None
-        wf.status = "running"
-        self._log(wf, f"🔀 步骤 [{step_id}] 已改由本地 {chosen} 执行，Host 立即续跑。")
-        self.wf_store.save(wf)
-        self._spawn_worker(workflow_id, mode="execute")
+        with self.wf_store.approval_lock(workflow_id):
+            wf = self.wf_store.load(workflow_id)
+            if wf.status != "awaiting_external_handoff" or not wf.external_handoff:
+                raise RuntimeError("当前工作流未处于外部交接等待状态。")
+            eh = wf.external_handoff
+            step_id = eh.get("step_id")
+            fallbacks = list(eh.get("available_local_fallbacks") or [])
+            chosen = (target_agent or (fallbacks[0] if fallbacks else "gemini")).strip().lower()
+            if chosen in ("gemini_app", eh.get("agent")):
+                raise ValueError("请选择不同的备用 Agent。")
+            for s in wf.steps:
+                if s.get("id") == step_id and s.get("status") == "awaiting_handoff":
+                    if chosen == "antigravity" and not _antigravity_eligible(s["category"], s.get("difficulty", "normal")):
+                        raise ValueError("反重力不能承接重型编码、构建、仿真或测试步骤。")
+                    s["agent"] = chosen
+                    s["status"] = "pending"
+                    s["error"] = None
+                    s["routing_note"] = f"🔀 已从 {eh.get('agent')} 交接切换至备用 Agent（{chosen}）执行"
+                    break
+            else:
+                raise RuntimeError("交接步骤与当前工作流状态不一致。")
+            self._revoke_handoff(wf)
+            wf.external_handoff = None
+            wf.error = None
+            wf.status = "running"
+            self._log(wf, f"🔀 步骤 [{step_id}] 已改由本地 {chosen} 执行，Host 立即续跑。")
+            self.wf_store.save(wf)
+            self._spawn_worker(workflow_id, mode="execute")
         if wait_sec > 0:
             return self.wait_for_workflow(workflow_id, wait_sec=wait_sec)
         return self.wf_store.load(workflow_id)
@@ -912,7 +1367,7 @@ class WorkflowEngine:
     def choose_quota_wait_async(self, workflow_id: str, *, wait_sec: float = 0.0) -> WorkflowState:
         """User chose '继续等待额度恢复后自动续跑'."""
         wf = self.wf_store.load(workflow_id)
-        if not wf.quota_wait:
+        if wf.status not in ("awaiting_quota_decision", "waiting_for_quota") or not wf.quota_wait:
             raise RuntimeError("当前工作流未处于额度等待决策状态。")
         if wf.worker_pid:
             try:
@@ -947,7 +1402,7 @@ class WorkflowEngine:
     ) -> WorkflowState:
         """User chose '切换 Agent 立即继续完成任务'."""
         wf = self.wf_store.load(workflow_id)
-        if not wf.quota_wait:
+        if wf.status not in ("awaiting_quota_decision", "waiting_for_quota") or not wf.quota_wait:
             raise RuntimeError("当前工作流未处于额度等待决策状态。")
         qw = wf.quota_wait
         old_agent = str(qw.get("agent") or "")
@@ -996,33 +1451,38 @@ class WorkflowEngine:
         return self.wf_store.load(workflow_id)
 
     def stop_workflow(self, workflow_id: str) -> WorkflowState:
-        wf = self.wf_store.load(workflow_id)
-        wf.status = "cancelled"
-        wf.error = "已由用户或主控手动终止"
-        wf.quota_wait = None
-        wf.external_handoff = None
-        if wf.planner_task_id:
-            try:
-                self.runner.stop_task(wf.planner_task_id)
-            except Exception:
-                pass
-        for s in wf.steps:
-            if s.get("status") in ("running", "quota_paused", "awaiting_handoff"):
-                if s.get("task_id"):
-                    try:
-                        self.runner.stop_task(str(s["task_id"]))
-                    except Exception:
-                        pass
-                s["status"] = "cancelled"
-        if wf.worker_pid:
-            try:
-                kill_process_tree(wf.worker_pid)
-            except Exception:
-                pass
-            wf.worker_pid = None
-        wf.final_summary_zh = format_workflow_summary_zh(wf)
-        self.wf_store.save(wf)
-        return wf
+        with self.wf_store.approval_lock(workflow_id):
+            wf = self.wf_store.load(workflow_id)
+            _discard_receipts(wf, self.wf_store.resolve_workflow_dir(workflow_id).parent.parent)
+            if wf.approved_by_user:
+                wf.approved_by_user = wf.auto_execute = False
+                wf.approved_at = None
+            wf.status = "cancelled"
+            wf.error = "已由用户或主控手动终止"
+            wf.quota_wait = None
+            wf.external_handoff = None
+            if wf.planner_task_id:
+                try:
+                    self.runner.stop_task(wf.planner_task_id)
+                except Exception:
+                    pass
+            for s in wf.steps:
+                if s.get("status") in ("running", "quota_paused", "awaiting_handoff"):
+                    if s.get("task_id"):
+                        try:
+                            self.runner.stop_task(str(s["task_id"]))
+                        except Exception:
+                            pass
+                    s["status"] = "cancelled"
+            if wf.worker_pid:
+                try:
+                    kill_process_tree(wf.worker_pid)
+                except Exception:
+                    pass
+                wf.worker_pid = None
+            wf.final_summary_zh = format_workflow_summary_zh(wf)
+            self.wf_store.save(wf)
+            return wf
 
     def wait_for_workflow(self, workflow_id: str, *, wait_sec: float = 15.0) -> WorkflowState:
         deadline = time.monotonic() + wait_sec
@@ -1053,7 +1513,7 @@ class WorkflowEngine:
                 getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
             )
-        subprocess.Popen(
+        process = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -1073,6 +1533,7 @@ class WorkflowEngine:
             creationflags=creationflags,
             close_fds=True,
         )
+        threading.Thread(target=process.wait, daemon=True).start()
 
     def _pause_for_quota(
         self,
@@ -1192,6 +1653,8 @@ class WorkflowEngine:
         start_perf = time.perf_counter()
         my_pid = os.getpid()
         wf = self.wf_store.load(workflow_id)
+        if wf.status == "awaiting_approval":
+            return wf
         wf.worker_pid = my_pid
         self.wf_store.save(wf)
 
@@ -1218,15 +1681,25 @@ class WorkflowEngine:
                         continue
                     if wf.status in ("failed", "cancelled", "awaiting_quota_decision"):
                         return self._finalize(wf, start_perf)
-                    if not wf.auto_execute:
+                    need_approval, reason = should_require_approval(
+                        wf.approval_mode,
+                        False if not wf.auto_execute else None,
+                        wf.steps,
+                    )
+                    wf.complexity_reason_zh = reason
+                    if need_approval and not wf.approved_by_user:
                         wf.status = "awaiting_approval"
+                        wf.auto_execute = False
                         wf.worker_pid = None
                         wf.final_summary_zh = format_workflow_summary_zh(wf)
-                        self._log(wf, "Codex 已完成任务大纲规划，正在等待你在面板中确认并启动执行。")
+                        self._log(wf, f"🛡️ 任务大纲规划完成（{reason}），正在等待你审批或调整分工后启动执行。")
+                        self.wf_store.save(wf)
                         self.wf_store.write_report(wf.workflow_id, wf.final_summary_zh)
                         return wf
 
                 wf = self._run_execution_phase(wf)
+                if wf.status == "awaiting_external_handoff":
+                    return wf  # Already published; a user may have resumed it by now.
                 if wf.status == "waiting_for_quota":
                     continue
                 return self._finalize(wf, start_perf)
@@ -1249,10 +1722,7 @@ class WorkflowEngine:
             if custom_name not in agent_enum:
                 agent_enum.append(custom_name)
         dynamic_schema["properties"]["steps"]["items"]["properties"]["agent"]["enum"] = agent_enum
-        schema_path.write_text(
-            json.dumps(dynamic_schema, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _write_workflow_file(schema_path, json.dumps(dynamic_schema, ensure_ascii=False, indent=2))
 
         health_cache: dict[str, bool] = {}
         planner_agent = wf.planner_agent
@@ -1332,52 +1802,8 @@ class WorkflowEngine:
             raise ValueError("规划师返回的大纲中没有包含有效步骤列表。")
 
         wf.plan_summary_zh = str(plan_data.get("summary_zh") or "").strip() or "已生成多 Agent 协同大纲。"
-        normalized_steps: list[dict[str, Any]] = []
-        valid_ids: set[str] = set()
-        for idx, item in enumerate(raw_steps, 1):
-            if not isinstance(item, dict):
-                continue
-            sid = str(item.get("id") or f"step_{idx}").strip()
-            valid_ids.add(sid)
-
-        for idx, item in enumerate(raw_steps, 1):
-            if not isinstance(item, dict):
-                continue
-            sid = str(item.get("id") or f"step_{idx}").strip()
-            category = str(item.get("category") or "coding").strip().lower()
-            difficulty = str(item.get("difficulty") or "normal").strip().lower()
-            if difficulty not in ("hard", "normal", "easy"):
-                difficulty = "normal"
-            suggested = str(item.get("agent") or "gemini").strip().lower()
-            assigned_agent, routing_note = _resolve_step_agent(
-                category, difficulty, suggested, wf.routing, health_cache
-            )
-            deps = [
-                str(d).strip()
-                for d in (item.get("depends_on") or [])
-                if str(d).strip() in valid_ids and str(d).strip() != sid
-            ]
-            sandbox = str(item.get("sandbox") or wf.default_sandbox)
-            if sandbox not in ("read-only", "workspace-write", "danger-full-access"):
-                sandbox = wf.default_sandbox
-            if wf.default_sandbox == "read-only":
-                sandbox = "read-only"
-
-            step = WorkflowStep(
-                id=sid,
-                title=str(item.get("title") or f"步骤 {idx}").strip(),
-                category=category,
-                difficulty=difficulty,
-                agent=assigned_agent,
-                sandbox=sandbox,
-                prompt=str(item.get("prompt") or "").strip(),
-                acceptance=str(item.get("acceptance") or "").strip(),
-                depends_on=deps,
-                routing_note=routing_note,
-            )
-            normalized_steps.append(step.to_dict())
-
-        wf.steps = normalized_steps
+        wf.steps = normalize_planned_steps(raw_steps, wf.routing, wf.default_sandbox, health_cache,
+                                           preserve_explicit_agent=False)
         self._log(
             wf,
             f"大纲规划完成，共拆分 {len(wf.steps)} 个子任务：{', '.join(s['title'] + '(' + s['agent'] + ')' for s in wf.steps)}",
@@ -1422,7 +1848,7 @@ class WorkflowEngine:
             )
         return "\n\n".join(sections)
 
-    def _execute_single_step(self, workflow_id: str, step_id: str) -> None:
+    def _execute_single_step(self, workflow_id: str, step_id: str) -> WorkflowState | None:
         wf = self.wf_store.load(workflow_id)
         if wf.status == "cancelled":
             return
@@ -1435,19 +1861,33 @@ class WorkflowEngine:
         # Handoffs are persisted, silent, and never launch a desktop window.
         if step.agent in ("gemini_app", "antigravity"):
             if step.agent == "antigravity":
-                if not _antigravity_eligible(step.category, step.difficulty):
+                receipt_path, receipt = self.wf_store.approval_receipt(wf, step_dict)
+                is_approved_grant = (wf.approved_by_user is True and receipt_path.is_file()
+                                     and json.loads(receipt_path.read_text(encoding="utf-8")) == receipt)
+                if not is_approved_grant and not _antigravity_eligible(step.category, step.difficulty):
                     step.status = "failed"
-                    step.error = "反重力仅可受控参与轻量任务，禁止重型编码、构建、仿真及测试循环。"
+                    step.error = "反重力仅可受控参与轻量任务；复杂或非轻量步骤需先经用户审批授权。"
                     self._update_step(workflow_id, step)
                     return
-                header = (
-                    "【反重力受控轻量步骤：由 Agent Host 显式指派】\n"
-                    "仅因其他 Agent 不便执行，使用原生联网/浏览器/图像工具联动或轻量文档定稿；保持主上下文简洁。\n"
-                    "仅可在本工作流 cwd 内进行必要的小范围文件写改，不得修改插件、Host 设置或工作流状态。"
-                    "禁止项目终端命令、构建、仿真、长测试循环及 self 编码子 Agent；不得自行关闭 Autopilot。\n"
-                    "完成后调用 control_auto_workflow(action=\"complete_handoff\", workflow_id=\""
-                    + wf.workflow_id + "\", result_text=\"实际结果与证据\") 回传续跑；不适合时使用 fallback_handoff。\n\n"
-                )
+                if is_approved_grant:
+                    header = (
+                        "【反重力已获用户审批授权步骤：由 Agent Host 按审批方案指派】\n"
+                        "本步骤已经用户明确审批通过：允许在本工作流 cwd 内执行该步骤所需的文件读写"
+                        + ("与必要项目验证命令" if step.sandbox != "read-only" else "（当前步骤为只读模式，不修改文件）")
+                        + "。\n"
+                        "严格禁止越出工作流 cwd、禁止修改插件目录、host_settings.json、hooks.json、workflow.json 或自行关闭 Autopilot。\n"
+                        "完成后必须立即调用 control_auto_workflow(action=\"complete_handoff\", workflow_id=\""
+                        + wf.workflow_id + "\", result_text=\"实际结果与验证证据\") 回传续跑，系统将自动回收临时授权；不适合时使用 fallback_handoff。\n\n"
+                    )
+                else:
+                    header = (
+                        "【反重力受控轻量步骤：由 Agent Host 显式指派】\n"
+                        "仅因其他 Agent 不便执行，使用原生联网/浏览器/图像工具联动或轻量文档定稿；保持主上下文简洁。\n"
+                        "当前只允许只读核查，不得修改插件、Host 设置或工作流状态。"
+                        "禁止项目终端命令、构建、仿真、长测试循环及 self 编码子 Agent；不得自行关闭 Autopilot。\n"
+                        "完成后调用 control_auto_workflow(action=\"complete_handoff\", workflow_id=\""
+                        + wf.workflow_id + "\", result_text=\"实际结果与证据\") 回传续跑；不适合时使用 fallback_handoff。\n\n"
+                    )
             elif step.category in ("web_search", "research"):
                 header = (
                     "【Gemini 应用端联网搜索 / 资料调研交接指令】\n"
@@ -1471,34 +1911,40 @@ class WorkflowEngine:
             if not re.fullmatch(r"[A-Za-z0-9_-]+", step.id):
                 raise ValueError("Invalid handoff step id")
             prompt_file = wdir / f"handoff_{step.id}.md"
-            prompt_file.write_text(full_prompt, encoding="utf-8")
+            _write_workflow_file(prompt_file, full_prompt)
             step.status = "awaiting_handoff"
             step.started_at = step.started_at or utc_now_iso()
             step.error = None
-            self._update_step(workflow_id, step)
-            fresh_wf = self.wf_store.load(workflow_id)
             hc: dict[str, bool] = {}
             fallbacks = _list_available_backups(step.agent, step.category, {step.agent}, hc, step.difficulty)
-            fresh_wf.status = "awaiting_external_handoff"
-            fresh_wf.external_handoff = {
-                "agent": step.agent,
-                "category": step.category,
-                "cwd": wf.cwd,
-                "step_id": step.id,
-                "step_title": step.title,
-                "prompt_text": full_prompt,
-                "prompt_file": str(prompt_file),
-                "available_local_fallbacks": fallbacks,
-                "created_at": utc_now_iso(),
-            }
-            self._log(
-                fresh_wf,
-                f"{_handoff_title(step.agent, step.category)}：步骤 [{step.id}] {step.title}，指令已静默落盘（未自动弹窗），等待回传或切换备用 Agent。",
-            )
-            fresh_wf.final_summary_zh = format_workflow_summary_zh(fresh_wf)
-            self.wf_store.save(fresh_wf)
-            self.wf_store.write_report(fresh_wf.workflow_id, fresh_wf.final_summary_zh)
-            return
+            with self.wf_store.approval_lock(workflow_id):
+                fresh_wf = self.wf_store.load(workflow_id)
+                if fresh_wf.status != "running":
+                    return fresh_wf
+                fresh_wf.steps = [step.to_dict() if item["id"] == step.id else item for item in fresh_wf.steps]
+                fresh_wf.worker_pid = None
+                fresh_wf.status = "awaiting_external_handoff"
+                fresh_wf.external_handoff = {
+                    "agent": step.agent,
+                    "category": step.category,
+                    "sandbox": step.sandbox,
+                    "approved_by_user": step.agent == "antigravity" and is_approved_grant,
+                    "cwd": wf.cwd,
+                    "step_id": step.id,
+                    "step_title": step.title,
+                    "prompt_text": full_prompt,
+                    "prompt_file": str(prompt_file),
+                    "available_local_fallbacks": fallbacks,
+                    "created_at": utc_now_iso(),
+                }
+                if step.agent == "antigravity" and is_approved_grant:
+                    receipt_path.replace(receipt_path.with_suffix(".json"))
+                fresh_wf.logs.append({"timestamp": utc_now_iso(), "message":
+                    f"{_handoff_title(step.agent, step.category)}：步骤 [{step.id}] 指令已就绪，等待回传或切换。"})
+                fresh_wf.final_summary_zh = format_workflow_summary_zh(fresh_wf)
+                self.wf_store.save(fresh_wf)
+                self.wf_store.write_report(fresh_wf.workflow_id, fresh_wf.final_summary_zh)
+                return fresh_wf
 
         max_attempts = wf.max_retries + 1
         tried_agents: set[str] = set()
@@ -1586,8 +2032,7 @@ class WorkflowEngine:
                             f"⚠️ 步骤 [{step.id}] {old_agent} 触发额度上限，Host 自动故障转移至 {backup} 继续执行...",
                         )
                         if backup == "antigravity":
-                            self._execute_single_step(workflow_id, step_id)
-                            return
+                            return self._execute_single_step(workflow_id, step_id)
                         continue
 
             if attempt < max_attempts:
@@ -1632,7 +2077,8 @@ class WorkflowEngine:
             progressed_skip = False
             for s in pending:
                 deps = s.get("depends_on") or []
-                if any(step_map.get(d, {}).get("status") in ("failed", "cancelled", "skipped") for d in deps):
+                if any(step_map[d].get("status") in ("failed", "cancelled", "skipped")
+                       and step_map[d].get("error") != USER_SKIPPED for d in deps):
                     s["status"] = "skipped"
                     s["error"] = "由于上游依赖步骤失败，已自动跳过"
                     progressed_skip = True
@@ -1643,7 +2089,8 @@ class WorkflowEngine:
             ready = [
                 s["id"]
                 for s in pending
-                if all(step_map.get(d, {}).get("status") == "completed" for d in (s.get("depends_on") or []))
+                if all(step_map[d].get("status") == "completed" or step_map[d].get("error") == USER_SKIPPED
+                       for d in (s.get("depends_on") or []))
             ]
             if not ready:
                 if any(s.get("status") in ("quota_paused", "awaiting_handoff") for s in wf.steps):
@@ -1658,7 +2105,9 @@ class WorkflowEngine:
             handoffs = [sid for sid in ready if step_map[sid].get("agent") in ("gemini_app", "antigravity")]
             wave = handoffs[:1] if handoffs else ready[: wf.max_parallel]
             if len(wave) == 1:
-                self._execute_single_step(wf.workflow_id, wave[0])
+                handoff_state = self._execute_single_step(wf.workflow_id, wave[0])
+                if handoff_state is not None:
+                    return handoff_state
             else:
                 self._log(wf, f"并行执行波次：{', '.join(wave)}")
                 with ThreadPoolExecutor(max_workers=len(wave)) as pool:
@@ -1670,7 +2119,11 @@ class WorkflowEngine:
         if wf.status not in ("cancelled", "awaiting_quota_decision", "waiting_for_quota", "awaiting_external_handoff"):
             if any(s.get("status") in ("quota_paused", "awaiting_handoff") for s in wf.steps):
                 return wf
-            any_failed = any(s.get("status") in ("failed", "skipped") for s in wf.steps)
+            any_failed = any(
+                s.get("status") == "failed"
+                or (s.get("status") == "skipped" and s.get("error") != USER_SKIPPED)
+                for s in wf.steps
+            )
             wf.status = "failed" if any_failed else "completed"
             self.wf_store.save(wf)
         return wf
