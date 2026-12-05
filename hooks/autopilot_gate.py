@@ -329,7 +329,8 @@ def evaluate(payload):
         return deny("工具参数格式无效。")
     if name == "call_mcp_tool":
         wrapper = {k.lower().replace("_", ""): v for k, v in args.items()}
-        if (len(wrapper) != len(args) or wrapper.get("servername") != "orchestrator"
+        if (len(wrapper) != len(args)
+                or wrapper.get("servername") not in ("orchestrator", "agent-host_orchestrator")
                 or wrapper.keys() - {"servername", "toolname", "arguments", "argumentsjson", "toolsummary"}
                 or ("arguments" in wrapper and "argumentsjson" in wrapper)):
             return deny()
@@ -339,10 +340,18 @@ def evaluate(payload):
             args = json.loads(args)
         if not isinstance(args, dict) or name not in HOST_TOOLS:
             return deny()
-    elif name.startswith(("mcp__orchestrator__", "mcp_orchestrator_")):
-        name = name.removeprefix("mcp__orchestrator__").removeprefix("mcp_orchestrator_")
-        if name not in HOST_TOOLS:
-            return deny()
+    else:
+        for mcp_prefix in (
+            "mcp__orchestrator__",
+            "mcp_orchestrator_",
+            "mcp__agent-host_orchestrator__",
+            "mcp_agent-host_orchestrator_",
+        ):
+            if name.startswith(mcp_prefix):
+                name = name[len(mcp_prefix):]
+                if name not in HOST_TOOLS:
+                    return deny()
+                break
     if name == "control_auto_workflow":
         if args.get("action") not in ("update_plan", "get_settings", "complete_handoff", "retry",
                                        "wait_quota", "switch_agent", "fallback_handoff", "stop",

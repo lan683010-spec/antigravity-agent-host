@@ -74,11 +74,28 @@ class GateTests(unittest.TestCase):
 
     def test_read_only_planning_and_mcp(self):
         for name in ["read_file", "view_file", "list_dir", "grep_search", "find_by_name",
-                     "mcp__orchestrator__inspect_auto_workflow", "ask_question", "update_steps",
+                     "mcp__orchestrator__inspect_auto_workflow",
+                     "mcp__agent-host_orchestrator__check_agents_health",
+                     "mcp_agent-host_orchestrator_start_auto_workflow",
+                     "ask_question", "update_steps",
                      "update_focus", "manage_task", "search_web", "start_auto_workflow",
                      "dispatch_agent_task", "inspect_auto_workflow"]:
             with self.subTest(name=name):
                 self.decision("allow", name)
+        for server in ("orchestrator", "agent-host_orchestrator"):
+            self.decision("allow", "call_mcp_tool", {
+                "ServerName": server, "ToolName": "check_agents_health", "Arguments": {}})
+            self.decision("allow", "call_mcp_tool", {
+                "ServerName": server, "ToolName": "control_auto_workflow",
+                "Arguments": {"action": "get_settings"}})
+            self.decision("deny", "call_mcp_tool", {
+                "ServerName": server, "ToolName": "control_auto_workflow",
+                "Arguments": {"action": "set_settings", "autopilot_enabled": False}})
+            self.decision("deny", "call_mcp_tool", {
+                "ServerName": server, "ToolName": "control_auto_workflow",
+                "Arguments": {"action": "approve", "workflow_id": "wf-1"}})
+        self.decision("deny", "call_mcp_tool", {
+            "ServerName": "other_mcp", "ToolName": "check_agents_health", "Arguments": {}})
 
     def test_valid_watcher(self):
         for prefix in ["", f"Set-Location '{self.root}'; ", f'cd "{self.root}"; ',
